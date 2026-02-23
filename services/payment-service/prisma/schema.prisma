@@ -1,0 +1,70 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Wallet {
+  id        String   @id @default(uuid())
+  userId    String   @unique
+  balance   Decimal  @default(0) @db.Decimal(10, 2)
+  currency  String   @default("NGN")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  transactions Transaction[]
+
+  @@map("wallets")
+}
+
+model Transaction {
+  id              String            @id @default(uuid())
+  walletId        String?
+  userId          String
+  type            TransactionType
+  amount          Decimal           @db.Decimal(10, 2)
+  currency        String            @default("NGN")
+  status          TransactionStatus @default(PENDING)
+  paymentMethod   PaymentMethod
+  reference       String            @unique
+  description     String?
+  metadata        Json?
+  
+  // For external payment tracking
+  externalRef     String?
+  
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  wallet          Wallet?           @relation(fields: [walletId], references: [id])
+
+  @@map("transactions")
+  @@index([userId])
+  @@index([reference])
+  @@index([status])
+}
+
+enum TransactionType {
+  CREDIT
+  DEBIT
+  REFUND
+}
+
+enum TransactionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
+}
+
+enum PaymentMethod {
+  WALLET
+  PAYSTACK
+  FLUTTERWAVE
+  INTERSWITCH
+  BANK_TRANSFER
+}
