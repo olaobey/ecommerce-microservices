@@ -1,37 +1,22 @@
-import * as crypto from 'crypto';
+import { createHmac, randomInt, timingSafeEqual } from 'crypto';
+import { env } from '../config/env';
+
+export const CODE_TTL_MINUTES = 15;
+export const MAX_CODE_ATTEMPTS = 5;
+
+/** Generates an unpredictable 6-digit code. */
+export const generateCode = (): string => randomInt(100000, 1000000).toString();
 
 /**
- * Generate a random 6-digit verification code
+ * Codes have few possible values, so a plain hash could be reversed instantly by
+ * anyone who reads the database. A keyed hash cannot.
  */
-export function generateVerificationCode(): string {
-  return Math.floor(100000 + Math.random() * 900000).toString();
-}
+export const hashCode = (code: string): string => createHmac('sha256', env.JWT_SECRET).update(code).digest('hex');
 
-/**
- * Generate a random token for password reset
- */
-export function generateResetToken(): string {
-  return crypto.randomBytes(32).toString('hex');
-}
+export const codeMatches = (code: string, storedHash: string): boolean => {
+  const actual = Buffer.from(hashCode(code));
+  const expected = Buffer.from(storedHash);
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+};
 
-/**
- * Hash a token for secure storage
- */
-export function hashToken(token: string): string {
-  return crypto.createHash('sha256').update(token).digest('hex');
-}
-
-/**
- * Check if a token has expired
- */
-export function isTokenExpired(expiry: Date | null): boolean {
-  if (!expiry) return true;
-  return new Date() > expiry;
-}
-
-/**
- * Get token expiry time (default 15 minutes from now)
- */
-export function getTokenExpiry(minutes: number = 15): Date {
-  return new Date(Date.now() + minutes * 60 * 1000);
-}
+export const codeExpiry = (): Date => new Date(Date.now() + CODE_TTL_MINUTES * 60 * 1000);

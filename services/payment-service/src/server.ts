@@ -1,17 +1,12 @@
 import app from './app';
-import dotenv from 'dotenv';
+import { env } from './config/env';
+import { startOutboxPublisher } from './services/outbox.publisher';
+import { disconnectProducer } from './utils/kafka';
+import { logger } from './utils/logger';
+import prisma from './utils/prisma';
+import { registerShutdown } from './utils/shutdown';
 
-dotenv.config();
+const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'payment-service started'));
+const outbox = startOutboxPublisher();
 
-const PORT = process.env.PORT || 3004;
-
-const server = app.listen(PORT, () => {
-  console.log(`Payment Service running on port ${PORT}`);
-});
-
-process.on('SIGTERM', () => {
-  console.log('SIGTERM signal received: closing HTTP server');
-  server.close(() => {
-    console.log('HTTP server closed');
-  });
-});
+registerShutdown(server, [() => outbox.stop(), () => disconnectProducer(), () => prisma.$disconnect()]);

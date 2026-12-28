@@ -1,85 +1,61 @@
 import { v2 as cloudinary } from 'cloudinary';
-import { unlink } from 'fs/promises';
+import { env } from '../config/env';
+import { AppError } from '../utils/errors';
+import { logger } from '../utils/logger';
 
-// Configure Cloudinary
+const isConfigured = Boolean(env.CLOUDINARY_CLOUD_NAME && env.CLOUDINARY_API_KEY && env.CLOUDINARY_API_SECRET);
+
 cloudinary.config({
-  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-  api_key: process.env.CLOUDINARY_API_KEY,
-  api_secret: process.env.CLOUDINARY_API_SECRET,
+  cloud_name: env.CLOUDINARY_CLOUD_NAME,
+  api_key: env.CLOUDINARY_API_KEY,
+  api_secret: env.CLOUDINARY_API_SECRET,
+  secure: true,
 });
 
 export class ImageService {
-  /**
-   * Upload an image to Cloudinary
-   * @param file - The file object from Multer
-   * @returns The URL of the uploaded image
-   */
-  async uploadImage(file: Express.Multer.File): Promise<string> {
-    try {
-      // Upload to Cloudinary
-      const result = await cloudinary.uploader.upload(file.path, {
-        folder: 'products',
-        resource_type: 'auto',
-        format: 'webp', // Force WebP format
-      });
-
-      // Delete local file after upload
-      await unlink(file.path);
-
-      return result.secure_url;
-    } catch (error) {
-      // Ensure file is deleted even if upload fails
-      try {
-        await unlink(file.path);
-      } catch (e) {
-        // Ignore unlink error
-      }
-      throw new Error('Image upload failed');
-    }
+  private uploadImage(file: Express.Multer.File): Promise<string> {
+    return new Promise((resolve, reject) => {
+      cloudinary.uploader
+        .upload_stream({ folder: 'products', resource_type: 'image', format: 'webp' }, (err, result) => {
+          if (err || !result) {
+            logger.error({ err }, 'image upload failed');
+            return reject(new AppError(502, 'Image upload failed'));
+          }
+          return resolve(result.secure_url);
+        })
+        .end(file.buffer);
+    });
   }
 
-  /**
-   * Upload multiple images
-   */
+  /** Uploads all images, or none: if one fails, the others are removed again. */
   async uploadImages(files: Express.Multer.File[]): Promise<string[]> {
-    const uploadPromises = files.map((file) => this.uploadImage(file));
-    return Promise.all(uploadPromises);
+    if (files.length === 0) return [];
+    if (!isConfigured) throw new AppError(503, 'Image uploads are not configured');
+
+    const results = await Promise.allSettled(files.map((file) => this.uploadImage(file)));
+    const urls = results.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []));
+    const failed = results.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (failed) {
+      await this.deleteImages(urls);
+      throw failed.reason;
+    }
+    return urls;
   }
 
-  /**
-   * Delete an image from Cloudinary
-   */
-  async deleteImage(imageUrl: string): Promise<void> {
-    try {
-      const publicId = this.extractPublicId(imageUrl);
-      if (publicId) {
-        await cloudinary.uploader.destroy(publicId);
-      }
-    } catch (error) {
-      console.error('Failed to delete image from Cloudinary:', error);
-      // We don't throw here to avoid blocking main operations if cleanup fails
-    }
-  }
-
-  /**
-   * Extract public ID from Cloudinary URL
-   */
-  private extractPublicId(url: string): string | null {
-    try {
-      // Example: https://res.cloudinary.com/demo/image/upload/v1234567890/products/sample.webp
-      const parts = url.split('/');
-      const filenameWithExtension = parts[parts.length - 1];
-      const folder = parts[parts.length - 2]; 
-      const filename = filenameWithExtension.split('.')[0];
-      
-      // If the folder is 'products' (or whatever we configured), include it
-      // Cloudinary structure can vary, but based on our upload:
-      if (folder === 'products') {
-        return `${folder}/${filename}`;
-      }
-      return filename;
-    } catch (error) {
-      return null;
-    }
+  /** Best effort: a leftover image must not fail the request. */
+  async deleteImages(urls: string[]): Promise<void> {
+    if (!isConfigured) return;
+    await Promise.all(
+      urls.map(async (url) => {
+        // Only images this service uploaded, e.g. .../products/sample.webp
+        const publicId = /\/(products\/[^/.]+)\.[a-z]+$/.exec(url)?.[1];
+        if (!publicId) return;
+        try {
+          await cloudinary.uploader.destroy(publicId);
+        } catch (err) {
+          logger.warn({ err, publicId }, 'image deletion failed');
+        }
+      }),
+    );
   }
 }

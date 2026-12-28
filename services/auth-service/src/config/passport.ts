@@ -1,123 +1,93 @@
+import { randomBytes, timingSafeEqual } from 'crypto';
+import { Request } from 'express';
 import passport from 'passport';
-import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
 import { Strategy as FacebookStrategy } from 'passport-facebook';
-import prisma from '../utils/prisma';
+import { Strategy as GoogleStrategy } from 'passport-google-oauth20';
+import { resolveOAuthUser } from '../services/oauth.service';
+import { env } from './env';
 
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || 'kv';
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || 'kv';
-const FACEBOOK_APP_ID = process.env.FACEBOOK_APP_ID || 'kv';
-const FACEBOOK_APP_SECRET = process.env.FACEBOOK_APP_SECRET || 'kv';
+const STATE_COOKIE = 'oauth_state';
 
-passport.serializeUser((user: any, done) => {
-  done(null, user.id);
-});
+/** Stores the OAuth `state` in a cookie, which ties the callback to the browser that started it. */
+export const cookieStateStore = {
+  store(req: Request, callback: (err: Error | null, state?: string) => void) {
+    const state = randomBytes(24).toString('base64url');
+    req.res!.cookie(STATE_COOKIE, state, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: env.PUBLIC_API_URL.startsWith('https://'),
+      maxAge: 10 * 60 * 1000,
+      path: '/api/auth',
+    });
+    callback(null, state);
+  },
 
-passport.deserializeUser(async (id: string, done) => {
-  try {
-    const user = await prisma.user.findUnique({ where: { id } });
-    done(null, user);
-  } catch (error) {
-    done(error, null);
-  }
-});
-
-// Google Strategy
-passport.use(
-  new GoogleStrategy(
-    {
-      clientID: GOOGLE_CLIENT_ID,
-      clientSecret: GOOGLE_CLIENT_SECRET,
-      callbackURL: '/api/auth/google/callback',
-    },
-    async (accessToken, refreshToken, profile, done) => {
-      try {
-        const existingUser = await prisma.user.findUnique({
-          where: { googleId: profile.id },
-        });
-
-        if (existingUser) {
-          return done(null, existingUser);
-        }
-
-        // If email exists but not linked to google, we might want to link or error.
-        // For simplicity, we assume if email matches, it's the same user or we create new.
-        // Here, we just create a new user if not found by Google ID.
-        // Ideally check by email too.
-        let userByEmail = null;
-        if (profile.emails && profile.emails.length > 0) {
-           userByEmail = await prisma.user.findUnique({ where: { email: profile.emails[0].value } });
-        }
-
-        if (userByEmail) {
-           // Link account
-           const updatedUser = await prisma.user.update({
-               where: { id: userByEmail.id },
-               data: { googleId: profile.id }
-           });
-           return done(null, updatedUser);
-        }
-
-        const newUser = await prisma.user.create({
-          data: {
-            email: profile.emails ? profile.emails[0].value : `google_${profile.id}@example.com`,
-            googleId: profile.id,
-            name: profile.displayName,
-            // Password is optional now
-          },
-        });
-        done(null, newUser);
-      } catch (error) {
-        done(error as Error, undefined);
-      }
+  verify(req: Request, state: string, callback: (err: Error | null, ok?: boolean, info?: unknown) => void) {
+    const cookie = (req.headers.cookie ?? '')
+      .split(';')
+      .map((part) => part.trim())
+      .find((part) => part.startsWith(`${STATE_COOKIE}=`));
+    const expected = Buffer.from(cookie?.slice(STATE_COOKIE.length + 1) ?? '');
+    const actual = Buffer.from(String(state ?? ''));
+    req.res!.clearCookie(STATE_COOKIE, { path: '/api/auth' });
+    if (expected.length === 0 || expected.length !== actual.length || !timingSafeEqual(expected, actual)) {
+      return callback(null, false, { message: 'Invalid OAuth state' });
     }
-  )
-);
+    return callback(null, true);
+  },
+};
 
-// Facebook Strategy
-passport.use(
-  new FacebookStrategy(
-    {
-      clientID: FACEBOOK_APP_ID,
-      clientSecret: FACEBOOK_APP_SECRET,
-      callbackURL: '/api/auth/facebook/callback',
-      profileFields: ['id', 'displayName', 'photos', 'email'],
-    },
-    async (accessToken, refreshToken, profile, done) => {
-      try {
-        const existingUser = await prisma.user.findUnique({
-          where: { facebookId: profile.id },
-        });
+const callbackURL = (provider: string) => `${env.PUBLIC_API_URL}/api/auth/${provider}/callback`;
 
-        if (existingUser) {
-          return done(null, existingUser);
-        }
+export const oauthProviders: Array<{ name: 'google' | 'facebook'; scope: string[] }> = [];
 
-        let userByEmail = null;
-        if (profile.emails && profile.emails.length > 0) {
-            userByEmail = await prisma.user.findUnique({ where: { email: profile.emails[0].value } });
-        }
+if (env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET) {
+  oauthProviders.push({ name: 'google', scope: ['profile', 'email'] });
+  passport.use(
+    new GoogleStrategy(
+      {
+        clientID: env.GOOGLE_CLIENT_ID,
+        clientSecret: env.GOOGLE_CLIENT_SECRET,
+        callbackURL: callbackURL('google'),
+        store: cookieStateStore as any,
+      },
+      (_accessToken, _refreshToken, profile, done) => {
+        const email = profile.emails?.[0];
+        resolveOAuthUser({
+          provider: 'google',
+          providerId: profile.id,
+          email: email?.value,
+          emailVerified: String(email?.verified) === 'true',
+          name: profile.displayName,
+        }).then((user) => done(null, user), done);
+      },
+    ),
+  );
+}
 
-        if (userByEmail) {
-            const updatedUser = await prisma.user.update({
-                where: { id: userByEmail.id },
-                data: { facebookId: profile.id }
-            });
-            return done(null, updatedUser);
-        }
-
-        const newUser = await prisma.user.create({
-          data: {
-            email: profile.emails ? profile.emails[0].value : `facebook_${profile.id}@example.com`,
-            facebookId: profile.id,
-            name: profile.displayName
-          },
-        });
-        done(null, newUser);
-      } catch (error) {
-        done(error as Error, undefined);
-      }
-    }
-  )
-);
+if (env.FACEBOOK_APP_ID && env.FACEBOOK_APP_SECRET) {
+  oauthProviders.push({ name: 'facebook', scope: ['email'] });
+  passport.use(
+    new FacebookStrategy(
+      {
+        clientID: env.FACEBOOK_APP_ID,
+        clientSecret: env.FACEBOOK_APP_SECRET,
+        callbackURL: callbackURL('facebook'),
+        profileFields: ['id', 'displayName', 'email'],
+        store: cookieStateStore,
+      } as any,
+      (_accessToken: string, _refreshToken: string, profile: any, done: (err: any, user?: any) => void) => {
+        resolveOAuthUser({
+          provider: 'facebook',
+          providerId: profile.id,
+          email: profile.emails?.[0]?.value,
+          // Facebook gives no per-address verification flag
+          emailVerified: false,
+          name: profile.displayName,
+        }).then((user) => done(null, user), done);
+      },
+    ),
+  );
+}
 
 export default passport;

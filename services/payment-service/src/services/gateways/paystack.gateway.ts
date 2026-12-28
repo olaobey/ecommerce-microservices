@@ -1,188 +1,61 @@
-import axios from 'axios';
-import { PaymentMethod, Transaction, TransactionStatus } from '@prisma/client';
-import { Decimal } from '@prisma/client/runtime/library';
-import prisma from '../../utils/prisma';
-import { PaymentGateway, InitializePaymentResponse, VerifyPaymentResponse } from './types';
-import crypto from 'crypto';
+import { PaymentMethod, Prisma } from '@prisma/client';
+import { createHmac } from 'crypto';
+import { IncomingHttpHeaders } from 'http';
+import { env } from '../../config/env';
+import { AppError } from '../../utils/errors';
+import { gatewayClient, gatewayError, requireSecret, safeEqual } from './http';
+import { GatewayResult, InitializeInput, PaymentGateway } from './types';
 
-const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY || '';
-const PAYSTACK_BASE_URL = 'https://api.paystack.co';
+const BASE_URL = 'https://api.paystack.co';
+const secretKey = () => requireSecret('Paystack', env.PAYSTACK_SECRET_KEY);
+const authorization = () => ({ Authorization: `Bearer ${secretKey()}` });
+
+const toResult = (data: any): GatewayResult => ({
+  reference: data.reference,
+  // Anything not final, such as "abandoned" or "ongoing", can still be completed by the customer
+  status: data.status === 'success' ? 'success' : ['failed', 'reversed'].includes(data.status) ? 'failed' : 'pending',
+  amount: new Prisma.Decimal(data.amount).div(100),
+  currency: data.currency,
+  externalRef: data.id?.toString(),
+});
 
 export class PaystackGateway implements PaymentGateway {
-  name = PaymentMethod.PAYSTACK;
+  readonly name = PaymentMethod.PAYSTACK;
 
-  async initializePayment(userId: string, amount: number, email: string, metadata?: any): Promise<InitializePaymentResponse> {
+  async initialize({ reference, amount, currency, email }: InitializeInput) {
+    const headers = authorization();
     try {
-      const response = await axios.post(
-        `${PAYSTACK_BASE_URL}/transaction/initialize`,
-        {
-          email,
-          amount: amount * 100, // Convert to kobo
-          metadata: {
-            ...metadata,
-            userId,
-          },
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
-            'Content-Type': 'application/json',
-          },
-        }
+      const { data } = await gatewayClient.post(
+        `${BASE_URL}/transaction/initialize`,
+        // Paystack expects an integer number of kobo
+        { reference, email, currency, amount: amount.mul(100).toNumber() },
+        { headers },
       );
-
-      const { reference, authorization_url } = response.data.data;
-
-      // Create pending transaction record
-      await prisma.transaction.create({
-        data: {
-          userId,
-          type: 'CREDIT',
-          amount: new Decimal(amount),
-          currency: 'NGN',
-          status: 'PENDING',
-          paymentMethod: this.name,
-          reference,
-          description: metadata?.description || 'Paystack payment',
-          metadata: metadata || {},
-        },
-      });
-
-      return {
-        reference,
-        authorizationUrl: authorization_url,
-        data: response.data.data
-      };
-    } catch (error: any) {
-      console.error('Paystack initialization error:', error.response?.data || error.message);
-      throw new Error('Failed to initialize Paystack payment');
+      return { authorizationUrl: data.data.authorization_url as string };
+    } catch (err) {
+      throw gatewayError('Paystack', err);
     }
   }
 
-  async verifyPayment(reference: string): Promise<VerifyPaymentResponse> {
+  async verify(reference: string): Promise<GatewayResult> {
+    const headers = authorization();
     try {
-      const response = await axios.get(
-        `${PAYSTACK_BASE_URL}/transaction/verify/${reference}`,
-        {
-          headers: {
-            Authorization: `Bearer ${PAYSTACK_SECRET_KEY}`,
-          },
-        }
-      );
-
-      const paystackData = response.data.data;
-      
-      const transaction = await prisma.transaction.findUnique({
-        where: { reference },
+      const { data } = await gatewayClient.get(`${BASE_URL}/transaction/verify/${encodeURIComponent(reference)}`, {
+        headers,
       });
-
-      if (!transaction) {
-        throw new Error('Transaction record not found');
-      }
-
-      if (paystackData.status === 'success') {
-        // Update transaction status
-        const updatedTransaction = await prisma.transaction.update({
-          where: { reference },
-          data: {
-            status: 'COMPLETED',
-            externalRef: paystackData.id.toString(),
-            metadata: {
-              ...(transaction.metadata as object || {}),
-              paystackData,
-            },
-          },
-        });
-
-        return {
-          status: 'success',
-          message: 'Payment verified successfully',
-          transaction: updatedTransaction,
-          data: paystackData
-        };
-      } else {
-        await prisma.transaction.update({
-          where: { reference },
-          data: { status: 'FAILED' },
-        });
-
-        return {
-          status: 'failed',
-          message: `Payment status: ${paystackData.status}`,
-          data: paystackData
-        };
-      }
-    } catch (error: any) {
-      console.error('Paystack verification error:', error.response?.data || error.message);
-      throw new Error('Failed to verify Paystack payment');
+      return toResult(data.data);
+    } catch (err) {
+      throw gatewayError('Paystack', err);
     }
   }
 
-  async handleWebhook(payload: any, signature?: string): Promise<VerifyPaymentResponse> {
-    // Verify signature
-    if (signature) {
-      const hash = crypto
-        .createHmac('sha512', PAYSTACK_SECRET_KEY)
-        .update(JSON.stringify(payload))
-        .digest('hex');
-      
-      if (hash !== signature) {
-        throw new Error('Invalid Paystack signature');
-      }
+  async parseWebhook(rawBody: Buffer, headers: IncomingHttpHeaders): Promise<GatewayResult | null> {
+    // The signature covers the exact bytes received, so it is computed before parsing.
+    const expected = createHmac('sha512', secretKey()).update(rawBody).digest('hex');
+    if (!safeEqual(String(headers['x-paystack-signature'] ?? ''), expected)) {
+      throw new AppError(401, 'Invalid webhook signature');
     }
-
-    const event = payload.event;
-    const data = payload.data;
-    const reference = data.reference;
-
-    if (event === 'charge.success') {
-      const transaction = await prisma.transaction.findUnique({
-        where: { reference },
-      });
-
-      if (!transaction) {
-        throw new Error('Transaction not found');
-      }
-
-      if (transaction.status === 'COMPLETED') {
-        return { status: 'success', message: 'Payment already processed', transaction };
-      }
-
-      const updatedTransaction = await prisma.transaction.update({
-        where: { reference },
-        data: {
-          status: 'COMPLETED',
-          externalRef: data.id.toString(),
-          metadata: {
-            ...(transaction.metadata as object || {}),
-            paystackData: data,
-          },
-        },
-      });
-
-      return {
-        status: 'success',
-        message: 'Payment processed via webhook',
-        transaction: updatedTransaction,
-        data,
-      };
-    } else if (event === 'charge.failed') {
-      await prisma.transaction.update({
-        where: { reference },
-        data: { status: 'FAILED' },
-      });
-
-      return {
-        status: 'failed',
-        message: 'Payment failed via webhook',
-        data,
-      };
-    }
-
-    return {
-      status: 'pending',
-      message: `Event ${event} received but not processed`,
-      data,
-    };
+    const payload = JSON.parse(rawBody.toString('utf8'));
+    return ['charge.success', 'charge.failed'].includes(payload.event) ? toResult(payload.data) : null;
   }
 }

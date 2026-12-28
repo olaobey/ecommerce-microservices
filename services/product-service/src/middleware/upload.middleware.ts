@@ -1,31 +1,22 @@
+import { NextFunction, Request, Response } from 'express';
 import multer from 'multer';
-import path from 'path';
-import { Request } from 'express';
+import { AppError } from '../utils/errors';
 
-// Multer config
-const storage = multer.diskStorage({
-  destination: function (_req: Request, _file: Express.Multer.File, cb: any) {
-    cb(null, 'tmp/'); // Save temporarily; ensure this directory exists or use /tmp based on OS
+const ALLOWED_TYPES = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+
+const upload = multer({
+  // Nothing is written to disk: files are streamed to Cloudinary from memory
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024, files: 5 },
+  fileFilter: (_req, file, cb) => {
+    if (ALLOWED_TYPES.includes(file.mimetype)) cb(null, true);
+    else cb(new AppError(400, 'Only JPEG, PNG, GIF and WebP images are allowed'));
   },
-  filename: function (_req: Request, file: Express.Multer.File, cb: any) {
-    cb(null, `${Date.now()}-${file.originalname}`);
-  },
-});
+}).array('images', 5);
 
-const fileFilter = (_req: Request, file: Express.Multer.File, cb: any) => {
-  const allowedFileTypes = /jpeg|jpg|png|gif|webp/;
-  const extname = allowedFileTypes.test(path.extname(file.originalname).toLowerCase());
-  const mimetype = allowedFileTypes.test(file.mimetype);
-
-  if (extname && mimetype) {
-    return cb(null, true);
-  } else {
-    cb(new Error('Images only!'));
-  }
+export const uploadImages = (req: Request, res: Response, next: NextFunction) => {
+  upload(req, res, (err: unknown) => {
+    if (err instanceof multer.MulterError) return next(new AppError(400, err.message));
+    return next(err);
+  });
 };
-
-export const upload = multer({
-  storage: storage,
-  limits: { fileSize: 1024 * 1024 * 5 }, // 5MB
-  fileFilter: fileFilter,
-});

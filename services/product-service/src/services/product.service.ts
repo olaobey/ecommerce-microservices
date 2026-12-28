@@ -1,85 +1,61 @@
-import prisma from '../utils/prisma';
+import { Product } from '@prisma/client';
 import { CreateProductInput, UpdateProductInput } from '../types/product.types';
-import { ImageService } from './image.service';
+import { AppError } from '../utils/errors';
+import prisma from '../utils/prisma';
 import { cache } from '../utils/redis';
+import { ImageService } from './image.service';
+
+const CACHE_TTL_SECONDS = 300;
+
+/** Prices are exact decimals in the database and plain numbers in the public API. */
+const toResponse = (product: Product) => ({ ...product, price: product.price.toNumber() });
+type ProductResponse = ReturnType<typeof toResponse>;
 
 export class ProductService {
-  private imageService: ImageService;
-
-  constructor() {
-    this.imageService = new ImageService();
-  }
+  private imageService = new ImageService();
 
   async createProduct(data: CreateProductInput) {
-    const product = await prisma.product.create({
-      data,
-    });
-    // Invalidate product list cache
+    const product = await prisma.product.create({ data });
     await cache.del('products:all');
-    return product;
+    return toResponse(product);
   }
 
   async getProducts() {
-    const cachedProducts = await cache.get('products:all');
-    if (cachedProducts) return cachedProducts;
+    const cached = await cache.get<ProductResponse[]>('products:all');
+    if (cached) return cached;
 
-    const products = await prisma.product.findMany();
-    await cache.set('products:all', products, 3600); // Cache for 1 hour
+    const products = (await prisma.product.findMany({ orderBy: { createdAt: 'desc' } })).map(toResponse);
+    await cache.set('products:all', products, CACHE_TTL_SECONDS);
     return products;
   }
 
   async getProductById(id: string) {
-    const cachedProduct = await cache.get(`product:${id}`);
-    if (cachedProduct) return cachedProduct;
+    const cached = await cache.get<ProductResponse>(`product:${id}`);
+    if (cached) return cached;
 
     const product = await prisma.product.findUnique({ where: { id } });
-    if (product) {
-      await cache.set(`product:${id}`, product, 3600);
-    }
-    return product;
+    if (!product) throw new AppError(404, 'Product not found');
+
+    const response = toResponse(product);
+    await cache.set(`product:${id}`, response, CACHE_TTL_SECONDS);
+    return response;
   }
 
   async updateProduct(id: string, data: UpdateProductInput) {
-    // If images are being updated, check for removals
-    if (data.images) {
-      const currentProduct = await this.getProductById(id);
-      if (currentProduct && currentProduct.images) {
-        const newImages = new Set(data.images);
-        const imagesToDelete = currentProduct.images.filter((img: string) => !newImages.has(img));
-        
-        // Delete removed images from Cloudinary
-        for (const img of imagesToDelete) {
-          await this.imageService.deleteImage(img);
-        }
-      }
-    }
+    const current = await prisma.product.findUnique({ where: { id }, select: { images: true } });
+    if (!current) throw new AppError(404, 'Product not found');
 
-    const updatedProduct = await prisma.product.update({
-      where: { id },
-      data,
-    });
+    const updated = await prisma.product.update({ where: { id }, data });
+    await cache.del(`product:${id}`, 'products:all');
 
-    // Invalidate caches
-    await cache.del(`product:${id}`);
-    await cache.del('products:all');
-
-    return updatedProduct;
+    // Images are removed only once the database no longer refers to them
+    await this.imageService.deleteImages(current.images.filter((image) => !updated.images.includes(image)));
+    return toResponse(updated);
   }
 
   async deleteProduct(id: string) {
-    const product = await this.getProductById(id);
-    if (product && product.images) {
-      // Delete all images from Cloudinary
-      for (const img of product.images) {
-        await this.imageService.deleteImage(img);
-      }
-    }
-    const result = await prisma.product.delete({ where: { id } });
-
-    // Invalidate caches
-    await cache.del(`product:${id}`);
-    await cache.del('products:all');
-
-    return result;
+    const deleted = await prisma.product.delete({ where: { id } });
+    await cache.del(`product:${id}`, 'products:all');
+    await this.imageService.deleteImages(deleted.images);
   }
 }

@@ -1,301 +1,276 @@
-import { PaymentMethod, Transaction } from '@prisma/client';
-import { PaymentGatewayFactory } from './gateways/gateway.factory';
+import { PaymentMethod, Prisma, Transaction } from '@prisma/client';
+import { randomUUID } from 'crypto';
+import { IncomingHttpHeaders } from 'http';
+import { env } from '../config/env';
+import { InitializePaymentInput } from '../schemas/payment.schema';
+import { AppError } from '../utils/errors';
+import { logger } from '../utils/logger';
 import prisma from '../utils/prisma';
-import axios from 'axios';
-import { PaymentPurpose } from '../types/payment.types';
-import { Decimal } from '@prisma/client/runtime/library';
-import { emitEvent } from '../utils/kafka';
-import redis, { cache } from '../utils/redis';
+import { recordPaymentEvent } from './events';
+import { getGateway } from './gateways/gateway.factory';
+import { GatewayResult } from './gateways/types';
+import { getOrder } from './order.client';
 
-const ORDER_SERVICE_URL = process.env.ORDER_SERVICE_URL || 'http://localhost:3003/api/orders';
+const CURRENCY = 'NGN';
+
+interface Charge {
+  amount: Prisma.Decimal;
+  currency: string;
+}
+
+export const toPublicTransaction = (t: Transaction) => ({
+  reference: t.reference,
+  status: t.status,
+  type: t.type,
+  amount: t.amount.toNumber(),
+  currency: t.currency,
+  paymentMethod: t.paymentMethod,
+  purpose: t.purpose,
+  orderId: t.orderId,
+  description: t.description,
+  createdAt: t.createdAt,
+});
 
 export class PaymentService {
-  /**
-   * Initialize payment using a specific gateway or method
-   */
-  async initializePayment(userId: string, email: string, amount: number, method: PaymentMethod, purpose: PaymentPurpose, orderId?: string, metadata?: any) {
-    if (method === PaymentMethod.WALLET) {
-      return await this.payWithWallet(userId, amount, orderId, metadata);
+  async initializePayment(userId: string, input: InitializePaymentInput) {
+    const charge = await this.resolveCharge(userId, input);
+    switch (input.paymentMethod) {
+      case 'WALLET':
+        return this.payWithWallet(userId, input, charge);
+      case 'BANK_TRANSFER':
+        return this.startBankTransfer(userId, input, charge);
+      default:
+        return this.startGatewayPayment(userId, input, charge);
     }
-
-    if (method === PaymentMethod.BANK_TRANSFER) {
-      return await this.initializeBankTransfer(userId, amount, metadata);
-    }
-
-    const gateway = PaymentGatewayFactory.getGateway(method);
-    const result = await gateway.initializePayment(userId, amount, email, {
-      ...metadata,
-      purpose,
-      orderId,
-    });
-
-    // Ensure the transaction created by the gateway has the purpose and orderId in metadata
-    await prisma.transaction.update({
-      where: { reference: result.reference },
-      data: {
-        metadata: {
-          ...(metadata || {}),
-          purpose,
-          orderId,
-        },
-      },
-    });
-
-    return result;
   }
 
-  /**
-   * Handle wallet payment (direct debit)
-   */
-  private async payWithWallet(userId: string, amount: number, orderId?: string, metadata?: any) {
-    if (!orderId) {
-      throw new Error('Order ID is required for wallet payments');
+  /** Decides what to charge. For orders this comes from the order service, never from the client. */
+  private async resolveCharge(userId: string, input: InitializePaymentInput): Promise<Charge> {
+    if (input.purpose === 'TOP_UP') {
+      return { amount: new Prisma.Decimal(input.amount!), currency: CURRENCY };
     }
+    const order = await getOrder(input.orderId!);
+    // The same answer as for an unknown order, so that order IDs cannot be probed
+    if (order.userId !== userId) throw new AppError(404, 'Order not found');
+    if (order.status !== 'PENDING') throw new AppError(409, 'This order is not awaiting payment');
 
-    const reference = `WLT-${Date.now()}-${Math.random().toString(36).substring(7)}`;
+    const amount = new Prisma.Decimal(order.totalAmount);
+    if (input.amount !== undefined && !amount.eq(input.amount)) {
+      throw new AppError(400, 'Amount does not match the order total', 'AMOUNT_MISMATCH');
+    }
+    return { amount, currency: order.currency };
+  }
 
-    const result = await prisma.$transaction(async (tx) => {
-      const wallet = await tx.wallet.findUnique({
-        where: { userId },
-      });
-
-      if (!wallet) {
-        throw new Error('Wallet not found');
-      }
-
-      if (wallet.balance.toNumber() < amount) {
-        throw new Error('Insufficient wallet balance');
-      }
-
-      const transaction = await tx.transaction.create({
-        data: {
-          userId,
-          walletId: wallet.id,
-          type: 'DEBIT',
-          amount: new Decimal(amount),
-          currency: wallet.currency,
-          status: 'COMPLETED',
-          paymentMethod: PaymentMethod.WALLET,
-          reference,
-          description: `Payment for order ${orderId}`,
-          metadata: {
-            ...metadata,
-            purpose: PaymentPurpose.ORDER_PAYMENT,
-            orderId,
-          },
-        },
-      });
-
-      await tx.wallet.update({
-        where: { id: wallet.id },
-        data: {
-          balance: { decrement: new Decimal(amount) },
-        },
-      });
-
-      return transaction;
-    });
-
-    await this.handleSuccessfulPayment(result);
-
+  private newTransaction(userId: string, input: InitializePaymentInput, charge: Charge, reference: string) {
     return {
+      userId,
       reference,
-      status: 'success',
-      message: 'Payment completed successfully using wallet balance',
+      amount: charge.amount,
+      currency: charge.currency,
+      paymentMethod: input.paymentMethod,
+      purpose: input.purpose,
+      orderId: input.orderId,
+      email: input.email,
+      metadata: input.metadata ?? {},
+      description: input.purpose === 'TOP_UP' ? 'Wallet top-up' : `Payment for order ${input.orderId}`,
     };
   }
 
-  /**
-   * Handle bank transfer initialization (placeholder for recording)
-   */
-  private async initializeBankTransfer(userId: string, amount: number, metadata?: any) {
-     // This would normally return bank details for the user to pay to
-     // For now, it just returns a reference
-     return {
-       reference: `BNK-${Date.now()}`,
-       message: 'Please transfer to the provided bank account and use this reference.',
-       bankDetails: {
-         bankName: 'Test Bank',
-         accountNumber: '1234567890',
-         accountName: 'E-commerce Services',
-       }
-     };
-  }
+  private async startGatewayPayment(userId: string, input: InitializePaymentInput, charge: Charge) {
+    const gateway = getGateway(input.paymentMethod);
+    const prefix = gateway.name === 'PAYSTACK' ? 'PSK' : 'FLW';
 
-  /**
-   * Verify payment by reference
-   */
-  async verifyPayment(reference: string) {
-    const transaction = await prisma.transaction.findUnique({
-      where: { reference },
+    // Saved first, so that a webhook can never arrive for an unknown payment
+    const transaction = await prisma.transaction.create({
+      data: { ...this.newTransaction(userId, input, charge, `${prefix}-${randomUUID()}`), type: 'CREDIT' },
     });
-
-    if (!transaction) {
-      throw new Error('Transaction not found');
-    }
-
-    if (transaction.status === 'COMPLETED') {
-        return { status: 'success' as const, message: 'Payment already verified', transaction, data: null };
-    }
-
-    // Check Redis for temporary status if needed (optional optimization)
-    const cachedStatus = await cache.get(`tx_status:${reference}`);
-    if (cachedStatus === 'COMPLETED') {
-      return { status: 'success' as const, message: 'Payment verified (from cache)', transaction, data: null };
-    }
-
-    const gateway = PaymentGatewayFactory.getGateway(transaction.paymentMethod);
-    const response = await gateway.verifyPayment(reference);
-
-    if (response.status === 'success' && response.transaction) {
-      await this.handleSuccessfulPayment(response.transaction);
-      // Cache the success status
-      await cache.set(`tx_status:${reference}`, 'COMPLETED', 300); // 5 mins
-    }
-
-    return response;
-  }
-
-  /**
-   * Handle gateway webhook
-   */
-  async handleGatewayWebhook(method: PaymentMethod, payload: any, signature?: string) {
-    const gateway = PaymentGatewayFactory.getGateway(method);
-    const response = await gateway.handleWebhook(payload, signature);
-
-    if (response.transaction) {
-      await this.processPaymentUpdate(response.transaction, response.status);
-    }
-
-    return response;
-  }
-
-  /**
-   * Central logic for handling any payment status update
-   */
-  async processPaymentUpdate(transaction: Transaction, status: 'success' | 'failed' | 'pending') {
-    const metadata = transaction.metadata as any;
-    const purpose = metadata?.purpose as PaymentPurpose;
-
-    if (status === 'success') {
-      if (purpose === PaymentPurpose.TOP_UP) {
-        await this.creditWallet(transaction.userId, transaction.amount);
-      }
-    }
-
-    // Emit Kafka event instead of direct HTTP calls
-    await emitEvent(`payment.${status}`, {
-      transactionId: transaction.id,
-      userId: transaction.userId,
-      amount: transaction.amount.toNumber(),
-      currency: transaction.currency,
-      status,
-      reference: transaction.reference,
-      type: transaction.type,
-      paymentMethod: transaction.paymentMethod,
-      metadata: {
-        ...metadata,
-        email: metadata?.email || 'user@example.com', // Ensure email is passed for notification service
-      }
-    });
-
-    console.log(`Payment update event emitted for transaction ${transaction.reference} with status ${status}`);
-  }
-
-  /**
-   * Send payment notification email via notification service
-   */
-  private async sendPaymentEmail(transaction: Transaction, status: 'SUCCESS' | 'FAILED' | 'PENDING') {
     try {
-      const NOTIFICATION_SERVICE_URL = process.env.NOTIFICATION_SERVICE_URL || 'http://localhost:3005/api/notifications';
-      
-      // We need the user's email. If it's not in metadata, we might need to fetch from auth service.
-      // For now, assume it's in metadata or provide a fallback
-      const email = (transaction.metadata as any)?.email || 'user@example.com'; 
-      
-      let subject = '';
-      let message = '';
+      const { authorizationUrl } = await gateway.initialize({
+        reference: transaction.reference,
+        ...charge,
+        email: input.email,
+        description: transaction.description ?? undefined,
+      });
+      return { reference: transaction.reference, authorizationUrl };
+    } catch (err) {
+      await prisma.transaction.update({ where: { id: transaction.id }, data: { status: 'FAILED' } });
+      throw err;
+    }
+  }
 
-      switch (status) {
-        case 'SUCCESS':
-          subject = transaction.type === 'DEBIT' ? 'Wallet Debit Successful' : 'Payment Successful';
-          message = transaction.type === 'DEBIT' 
-            ? `Your wallet has been debited with ${transaction.currency} ${transaction.amount}. Reference: ${transaction.reference}`
-            : `Your payment of ${transaction.currency} ${transaction.amount} was successful. Reference: ${transaction.reference}`;
-          break;
-        case 'FAILED':
-          subject = transaction.type === 'DEBIT' ? 'Wallet Debit Failed' : 'Payment Failed';
-          message = transaction.type === 'DEBIT'
-            ? `Your wallet debit of ${transaction.currency} ${transaction.amount} failed. Reference: ${transaction.reference}`
-            : `Your payment of ${transaction.currency} ${transaction.amount} failed. Reference: ${transaction.reference}`;
-          break;
-        case 'PENDING':
-          subject = transaction.type === 'DEBIT' ? 'Wallet Debit Pending' : 'Payment Pending';
-          message = `Your payment/debit of ${transaction.currency} ${transaction.amount} is pending. Reference: ${transaction.reference}`;
-          break;
+  private async payWithWallet(userId: string, input: InitializePaymentInput, charge: Charge) {
+    // One reference per order: the unique index makes a double payment impossible
+    const reference = `WLT-${input.orderId}`;
+    try {
+      await prisma.$transaction(async (tx) => {
+        const transaction = await tx.transaction.create({
+          data: {
+            ...this.newTransaction(userId, input, charge, reference),
+            type: 'DEBIT',
+            status: 'COMPLETED',
+          },
+        });
+        // Check and debit are one statement, so parallel payments cannot overspend
+        const { count } = await tx.wallet.updateMany({
+          where: { userId, currency: charge.currency, balance: { gte: charge.amount } },
+          data: { balance: { decrement: charge.amount } },
+        });
+        if (count === 0) throw new AppError(400, 'Insufficient wallet balance', 'INSUFFICIENT_BALANCE');
+
+        const wallet = await tx.wallet.findUniqueOrThrow({ where: { userId } });
+        await tx.transaction.update({ where: { id: transaction.id }, data: { walletId: wallet.id } });
+        await recordPaymentEvent(tx, transaction, 'success');
+      });
+    } catch (err: any) {
+      if (err?.code === 'P2002') throw new AppError(409, 'This order has already been paid');
+      throw err;
+    }
+    return { reference, status: 'success', message: 'Payment completed successfully using wallet balance' };
+  }
+
+  private async startBankTransfer(userId: string, input: InitializePaymentInput, charge: Charge) {
+    if (!env.BANK_NAME || !env.BANK_ACCOUNT_NUMBER || !env.BANK_ACCOUNT_NAME) {
+      throw new AppError(503, 'Bank transfers are not configured', 'GATEWAY_NOT_CONFIGURED');
+    }
+    const { reference } = await prisma.transaction.create({
+      data: { ...this.newTransaction(userId, input, charge, `BNK-${randomUUID()}`), type: 'CREDIT' },
+    });
+    return {
+      reference,
+      amount: charge.amount.toNumber(),
+      currency: charge.currency,
+      message: 'Please transfer to the bank account below and use the reference as the narration.',
+      bankDetails: {
+        bankName: env.BANK_NAME,
+        accountNumber: env.BANK_ACCOUNT_NUMBER,
+        accountName: env.BANK_ACCOUNT_NAME,
+      },
+    };
+  }
+
+  async verifyPayment(reference: string, user: Express.User) {
+    const transaction = await prisma.transaction.findUnique({ where: { reference } });
+    if (!transaction || (transaction.userId !== user.id && user.role !== 'ADMIN')) {
+      throw new AppError(404, 'Transaction not found');
+    }
+    const external = transaction.paymentMethod === 'PAYSTACK' || transaction.paymentMethod === 'FLUTTERWAVE';
+    if (transaction.status === 'COMPLETED' || !external) return transaction;
+
+    const result = await getGateway(transaction.paymentMethod).verify(reference);
+    return (await this.settle(transaction.paymentMethod, { ...result, reference })) ?? transaction;
+  }
+
+  async handleWebhook(gatewayName: string, rawBody: Buffer, headers: IncomingHttpHeaders) {
+    const gateway = getGateway(gatewayName.toUpperCase());
+    const result = await gateway.parseWebhook(rawBody, headers);
+    if (!result) return;
+    if (!(await this.settle(gateway.name, result))) {
+      logger.warn({ reference: result.reference, gateway: gateway.name }, 'webhook for an unknown transaction');
+    }
+  }
+
+  /**
+   * The only place where a pending payment is completed or failed. The status change,
+   * wallet credit and event are committed together, and the conditional update lets
+   * exactly one caller through, however many webhooks and verifications race.
+   */
+  async settle(
+    method: PaymentMethod,
+    result: GatewayResult,
+    extraMetadata: Record<string, string> = {},
+  ): Promise<Transaction | null> {
+    return prisma.$transaction(async (tx) => {
+      const transaction = await tx.transaction.findUnique({ where: { reference: result.reference } });
+      if (!transaction || transaction.paymentMethod !== method) return null;
+      if (result.status === 'pending') return transaction;
+
+      const metadata = { ...(transaction.metadata as object), ...extraMetadata };
+
+      if (result.status === 'failed') {
+        const { count } = await tx.transaction.updateMany({
+          where: { id: transaction.id, status: 'PENDING' },
+          data: { status: 'FAILED', metadata },
+        });
+        const updated = await tx.transaction.findUniqueOrThrow({ where: { id: transaction.id } });
+        if (count === 1) await recordPaymentEvent(tx, updated, 'failed');
+        return updated;
       }
 
-      await axios.post(`${NOTIFICATION_SERVICE_URL}/send`, {
-        to: email,
-        subject,
-        text: message,
+      if (!result.amount || result.amount.lt(transaction.amount) || result.currency !== transaction.currency) {
+        logger.error(
+          { reference: transaction.reference, paid: result.amount?.toFixed(2), currency: result.currency },
+          'amount received does not match the transaction, manual review needed',
+        );
+        await tx.transaction.updateMany({
+          where: { id: transaction.id, status: { not: 'COMPLETED' } },
+          data: {
+            status: 'PROCESSING',
+            externalRef: result.externalRef,
+            metadata: {
+              ...metadata,
+              reviewReason: 'AMOUNT_MISMATCH',
+              receivedAmount: result.amount?.toFixed(2) ?? null,
+              receivedCurrency: result.currency ?? null,
+            },
+          },
+        });
+        return tx.transaction.findUniqueOrThrow({ where: { id: transaction.id } });
+      }
+
+      const { count } = await tx.transaction.updateMany({
+        // A payment first reported as failed can still succeed later
+        where: { id: transaction.id, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } },
+        data: { status: 'COMPLETED', externalRef: result.externalRef, metadata },
       });
-      
-      console.log(`Email notification sent for transaction ${transaction.reference} with status ${status}`);
-    } catch (error: any) {
-      console.error(`Failed to send email notification for transaction ${transaction.reference}:`, error.message);
-    }
-  }
-
-  /**
-   * Central logic for handling a successful payment (legacy, for compatibility)
-   */
-  async handleSuccessfulPayment(transaction: Transaction) {
-    await this.processPaymentUpdate(transaction, 'success');
-  }
-
-  /**
-   * Credit user wallet
-   */
-  private async creditWallet(userId: string, amount: Decimal) {
-    const wallet = await prisma.wallet.findUnique({
-      where: { userId },
+      if (count === 1) {
+        if (transaction.purpose === 'TOP_UP') {
+          const wallet = await tx.wallet.upsert({
+            where: { userId: transaction.userId },
+            create: { userId: transaction.userId, currency: transaction.currency, balance: transaction.amount },
+            update: { balance: { increment: transaction.amount } },
+          });
+          await tx.transaction.update({ where: { id: transaction.id }, data: { walletId: wallet.id } });
+        }
+        await recordPaymentEvent(tx, transaction, 'success');
+      }
+      return tx.transaction.findUniqueOrThrow({ where: { id: transaction.id } });
     });
-
-    if (wallet) {
-      await prisma.wallet.update({
-        where: { id: wallet.id },
-        data: {
-          balance: { increment: amount },
-        },
-      });
-    }
   }
 
-  /**
-   * Notify Order Service of payment status
-   */
-  private async notifyOrderService(orderId: string, status: string) {
-    try {
-      await axios.put(`${ORDER_SERVICE_URL}/${orderId}`, {
-        status,
-      }, {
-        headers: {
-          'Content-Type': 'application/json',
-          // Internal service secret could go here
-        },
-      });
-      console.log(`Notified Order Service for order ${orderId} with status ${status}`);
-    } catch (error: any) {
-      console.error(`Failed to notify Order Service for order ${orderId}:`, error.message);
-      // In a real app, you might want to queue this for retry
+  /** Administrator decision on a bank transfer. */
+  async resolveBankTransfer(reference: string, adminId: string, decision: 'confirm' | 'reject', reason?: string) {
+    const transaction = await prisma.transaction.findUnique({ where: { reference } });
+    if (!transaction || transaction.paymentMethod !== 'BANK_TRANSFER') {
+      throw new AppError(404, 'Bank transfer not found');
     }
+    if (transaction.status !== 'PENDING') {
+      throw new AppError(409, `Transaction is already ${transaction.status.toLowerCase()}`);
+    }
+    const now = new Date().toISOString();
+    const updated = await this.settle(
+      'BANK_TRANSFER',
+      {
+        reference,
+        status: decision === 'confirm' ? 'success' : 'failed',
+        amount: transaction.amount,
+        currency: transaction.currency,
+      },
+      decision === 'confirm'
+        ? { confirmedBy: adminId, confirmedAt: now }
+        : { rejectedBy: adminId, rejectedAt: now, rejectionReason: reason ?? 'No reason provided' },
+    );
+    return updated!;
   }
 
-  /**
-   * Get all supported payment methods
-   */
-  async getSupportedMethods() {
-    return Object.values(PaymentMethod);
+  async getPendingTransfers(page: number, limit: number) {
+    const where: Prisma.TransactionWhereInput = { paymentMethod: 'BANK_TRANSFER', status: 'PENDING' };
+    const [transactions, total] = await Promise.all([
+      prisma.transaction.findMany({ where, skip: (page - 1) * limit, take: limit, orderBy: { createdAt: 'desc' } }),
+      prisma.transaction.count({ where }),
+    ]);
+    return {
+      transactions: transactions.map((t) => ({ ...toPublicTransaction(t), userId: t.userId })),
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    };
   }
 }

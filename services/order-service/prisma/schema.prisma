@@ -4,7 +4,8 @@ datasource db {
 }
 
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  engineType = "client"
 }
 
 model Order {
@@ -13,9 +14,17 @@ model Order {
   totalAmount Decimal     @db.Decimal(10, 2)
   status      OrderStatus @default(PENDING)
   items       OrderItem[]
+
+  /// Reference of the payment that settled this order
+  paymentReference String?
+  /// Set once a cancelled order's stock has been returned
+  stockReleasedAt  DateTime?
+
   createdAt   DateTime    @default(now())
   updatedAt   DateTime    @updatedAt
 
+  @@index([userId, createdAt])
+  @@index([status, createdAt])
   @@map("orders")
 }
 
@@ -27,6 +36,7 @@ model OrderItem {
   quantity  Int
   price     Decimal @db.Decimal(10, 2)
 
+  @@index([orderId])
   @@map("order_items")
 }
 
@@ -36,4 +46,18 @@ enum OrderStatus {
   SHIPPED
   DELIVERED
   CANCELLED
+}
+
+/// Money that was received but could not be applied to an order. Needs a manual refund or review.
+model PaymentIssue {
+  id        String    @id @default(uuid())
+  orderId   String
+  reference String    @unique
+  amount    Decimal   @db.Decimal(10, 2)
+  currency  String
+  reason    String
+  createdAt DateTime  @default(now())
+
+  @@index([orderId])
+  @@map("payment_issues")
 }

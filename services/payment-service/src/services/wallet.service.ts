@@ -1,225 +1,87 @@
-import prisma from '../utils/prisma';
 import { Prisma } from '@prisma/client';
-const { Decimal } = Prisma;
-import { CreditWalletInput, DebitWalletInput, CreateWalletInput } from '../types/payment.types';
-import { emitEvent } from '../utils/kafka';
+import { WalletAdjustmentInput } from '../schemas/payment.schema';
+import { AppError } from '../utils/errors';
+import prisma from '../utils/prisma';
+import { recordPaymentEvent } from './events';
+import { toPublicTransaction } from './payment.service';
+
+const CURRENCY = 'NGN';
 
 export class WalletService {
-  /**
-   * Create a new wallet for a user
-   */
-  async createWallet(data: CreateWalletInput) {
-    const existingWallet = await prisma.wallet.findUnique({
-      where: { userId: data.userId },
-    });
-
-    if (existingWallet) {
-      throw new Error('Wallet already exists for this user');
-    }
-
-    const wallet = await prisma.wallet.create({
-      data: {
-        userId: data.userId,
-        currency: data.currency || 'NGN',
-        balance: new Decimal(0),
-      },
-    });
-
-    return wallet;
-  }
-
-  /**
-   * Get wallet by user ID
-   */
-  async getWalletByUserId(userId: string) {
-    const wallet = await prisma.wallet.findUnique({
+  /** Returns the user's wallet, creating an empty one on first use. */
+  async getOrCreateWallet(userId: string) {
+    const wallet = await prisma.wallet.upsert({
       where: { userId },
-      include: {
-        transactions: {
-          orderBy: { createdAt: 'desc' },
-          take: 10,
-        },
-      },
+      create: { userId, currency: CURRENCY },
+      update: {},
     });
-
-    return wallet;
+    return { balance: wallet.balance.toNumber(), currency: wallet.currency };
   }
 
-  /**
-   * Get wallet balance
-   */
-  async getBalance(userId: string) {
-    const wallet = await prisma.wallet.findUnique({
-      where: { userId },
-      select: { balance: true, currency: true },
-    });
-
-    if (!wallet) {
-      throw new Error('Wallet not found');
-    }
-
-    return {
-      balance: wallet.balance.toNumber(),
-      currency: wallet.currency,
-    };
+  creditWallet(input: WalletAdjustmentInput, adminId: string) {
+    return this.adjust('CREDIT', input, adminId);
   }
 
-  /**
-   * Credit wallet (add funds)
-   */
-  async creditWallet(data: CreditWalletInput) {
-    const wallet = await prisma.wallet.findUnique({
-      where: { userId: data.userId },
-    });
+  debitWallet(input: WalletAdjustmentInput, adminId: string) {
+    return this.adjust('DEBIT', input, adminId);
+  }
 
-    if (!wallet) {
-      throw new Error('Wallet not found');
-    }
-
-    // Check for duplicate reference
-    const existingTransaction = await prisma.transaction.findUnique({
-      where: { reference: data.reference },
-    });
-
-    if (existingTransaction) {
-      throw new Error('Transaction with this reference already exists');
-    }
-
-    // Use transaction to ensure atomicity
-    const result = await prisma.$transaction(async (tx) => {
-      // Create transaction record
-      const transaction = await tx.transaction.create({
-        data: {
-          walletId: wallet.id,
-          userId: data.userId,
-          type: 'CREDIT',
-          amount: new Decimal(data.amount),
-          currency: wallet.currency,
-          status: 'COMPLETED',
-          paymentMethod: 'WALLET',
-          reference: data.reference,
-          description: data.description || 'Wallet credit',
-        },
-      });
-
-      // Update wallet balance
-      const updatedWallet = await tx.wallet.update({
-        where: { id: wallet.id },
-        data: {
-          balance: {
-            increment: new Decimal(data.amount),
+  private async adjust(type: 'CREDIT' | 'DEBIT', input: WalletAdjustmentInput, adminId: string) {
+    const { userId, reference, description } = input;
+    const amount = new Prisma.Decimal(input.amount);
+    try {
+      return await prisma.$transaction(async (tx) => {
+        const wallet = await tx.wallet.upsert({
+          where: { userId },
+          create: { userId, currency: CURRENCY },
+          update: {},
+        });
+        const transaction = await tx.transaction.create({
+          data: {
+            walletId: wallet.id,
+            userId,
+            type,
+            amount,
+            currency: wallet.currency,
+            status: 'COMPLETED',
+            paymentMethod: 'WALLET',
+            reference,
+            description: description ?? `Wallet ${type.toLowerCase()}`,
+            metadata: { adjustedBy: adminId },
           },
-        },
+        });
+        const { count } = await tx.wallet.updateMany({
+          where: { id: wallet.id, ...(type === 'DEBIT' && { balance: { gte: amount } }) },
+          data: { balance: type === 'CREDIT' ? { increment: amount } : { decrement: amount } },
+        });
+        if (count === 0) throw new AppError(400, 'Insufficient wallet balance', 'INSUFFICIENT_BALANCE');
+
+        await recordPaymentEvent(tx, transaction, 'success');
+        const updated = await tx.wallet.findUniqueOrThrow({ where: { id: wallet.id } });
+        return {
+          transaction: toPublicTransaction(transaction),
+          wallet: { balance: updated.balance.toNumber(), currency: updated.currency },
+        };
       });
-
-      return { transaction, wallet: updatedWallet };
-    });
-
-    // Send success email
-    const { PaymentService } = require('./payment.service');
-    const paymentService = new PaymentService();
-    await paymentService.processPaymentUpdate(result.transaction, 'success');
-
-    return result;
+    } catch (err: any) {
+      if (err?.code === 'P2002') throw new AppError(409, 'Transaction with this reference already exists');
+      throw err;
+    }
   }
 
-  /**
-   * Debit wallet (remove fun             
-   * 
-   * 
-   * 
-   * 
-   * 
-   * 
-   * 
-   * 
-   
-  
-  async debitWallet(data: DebitWalletInput) {
-    const wallet = await prisma.wallet.findUnique({
-      where: { userId: data.userId },
-    });
-
-    if (!wallet) {
-      throw new Error('Wallet not found');
-    }
-
-    // Check sufficient balance
-    if (wallet.balance.toNumber() < data.amount) {
-      throw new Error('Insufficient wallet balance');
-    }
-
-    // Check for duplicate reference
-    const existingTransaction = await prisma.transaction.findUnique({
-      where: { reference: data.reference },
-    });
-
-    if (existingTransaction) {
-      throw new Error('Transaction with this reference already exists');
-    }
-
-    // Use transaction to ensure atomicity
-    const result = await prisma.$transaction(async (tx) => {
-      // Create transaction record
-      const transaction = await tx.transaction.create({
-        data: {
-          walletId: wallet.id,
-          userId: data.userId,
-          type: 'DEBIT',
-          amount: new Decimal(data.amount),
-          currency: wallet.currency,
-          status: 'COMPLETED',
-          paymentMethod: 'WALLET',
-          reference: data.reference,
-          description: data.description || 'Wallet debit',
-        },
-      });
-
-      // Update wallet balance
-      const updatedWallet = await tx.wallet.update({
-        where: { id: wallet.id },
-        data: {
-          balance: {
-            decrement: new Decimal(data.amount),
-          },
-        },
-      });
-
-      return { transaction, wallet: updatedWallet };
-    });
-
-    // Send success email
-    const { PaymentService } = require('./payment.service');
-    const paymentService = new PaymentService();
-    await paymentService.processPaymentUpdate(result.transaction, 'success');
-
-    return result;
-  }
-
-  /**
-   * Get wallet transactions
-   */
-  async getTransactions(userId: string, page: number = 1, limit: number = 20) {
-    const skip = (page - 1) * limit;
-
+  async getTransactions(userId: string, page: number, limit: number) {
     const [transactions, total] = await Promise.all([
       prisma.transaction.findMany({
         where: { userId },
-        skip,
+        skip: (page - 1) * limit,
         take: limit,
         orderBy: { createdAt: 'desc' },
       }),
       prisma.transaction.count({ where: { userId } }),
     ]);
-
     return {
-      transactions,
-      pagination: {
-        page,
-        limit,
-        total,
-        totalPages: Math.ceil(total / limit),
-      },
+      transactions: transactions.map(toPublicTransaction),
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
 }

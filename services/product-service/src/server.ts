@@ -1,17 +1,10 @@
 import app from './app';
-import dotenv from 'dotenv';
+import { env } from './config/env';
+import { logger } from './utils/logger';
+import prisma from './utils/prisma';
+import redis from './utils/redis';
+import { registerShutdown } from './utils/shutdown';
 
-dotenv.config();
+const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'product-service started'));
 
-const PORT = process.env.PORT || 3002;
-
-const server = app.listen(PORT, () => {
-  console.log(`Product Service running on port ${PORT}`);
-});
-
-process.on('SIGTERM', () => {
-  console.log('SIGTERM signal received: closing HTTP server');
-  server.close(() => {
-    console.log('HTTP server closed');
-  });
-});
+registerShutdown(server, [() => prisma.$disconnect(), () => redis.disconnect()]);

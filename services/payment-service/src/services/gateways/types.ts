@@ -1,22 +1,29 @@
-import { PaymentMethod, Transaction } from '@prisma/client';
+import { PaymentMethod, Prisma } from '@prisma/client';
+import { IncomingHttpHeaders } from 'http';
 
-export interface InitializePaymentResponse {
+export interface InitializeInput {
+  /** Our own unique reference, saved before the provider is called */
   reference: string;
-  authorizationUrl: string;
-  externalRef?: string;
-  data?: any;
+  amount: Prisma.Decimal;
+  currency: string;
+  email: string;
+  description?: string;
 }
 
-export interface VerifyPaymentResponse {
+/** What a provider says about a payment, in one common form. */
+export interface GatewayResult {
+  reference: string;
   status: 'success' | 'failed' | 'pending';
-  message: string;
-  transaction?: Transaction;
-  data?: any;
+  amount?: Prisma.Decimal;
+  currency?: string;
+  externalRef?: string;
 }
 
+/** Gateways only talk to the provider. They never change our own records. */
 export interface PaymentGateway {
-  name: PaymentMethod;
-  initializePayment(userId: string, amount: number, email: string, metadata?: any): Promise<InitializePaymentResponse>;
-  verifyPayment(reference: string): Promise<VerifyPaymentResponse>;
-  handleWebhook(payload: any, signature?: string): Promise<VerifyPaymentResponse>;
+  readonly name: PaymentMethod;
+  initialize(input: InitializeInput): Promise<{ authorizationUrl: string }>;
+  verify(reference: string): Promise<GatewayResult>;
+  /** Checks authenticity first and throws if it cannot be proven. Returns null for irrelevant events. */
+  parseWebhook(rawBody: Buffer, headers: IncomingHttpHeaders): Promise<GatewayResult | null>;
 }

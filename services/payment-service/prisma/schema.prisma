@@ -4,7 +4,8 @@ datasource db {
 }
 
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  engineType = "client"
 }
 
 model Wallet {
@@ -32,6 +33,11 @@ model Transaction {
   reference       String            @unique
   description     String?
   metadata        Json?
+
+  purpose         PaymentPurpose?
+  orderId         String?
+  /// Where receipts are sent
+  email           String?
   
   // For external payment tracking
   externalRef     String?
@@ -45,6 +51,7 @@ model Transaction {
   @@index([userId])
   @@index([reference])
   @@index([status])
+  @@index([orderId])
 }
 
 enum TransactionType {
@@ -67,4 +74,22 @@ enum PaymentMethod {
   FLUTTERWAVE
   INTERSWITCH
   BANK_TRANSFER
+}
+
+enum PaymentPurpose {
+  TOP_UP
+  ORDER_PAYMENT
+}
+
+/// Events saved in the same database transaction as the change they describe, then sent to Kafka.
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  topic       String
+  key         String
+  payload     Json
+  createdAt   DateTime  @default(now())
+  publishedAt DateTime?
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
 }

@@ -1,57 +1,44 @@
-import { EachMessageHandler } from 'kafkajs';
-import { startConsumer } from '../utils/kafka';
+import { paymentEventSchema } from '../schemas/email.schema';
 import { EmailService } from '../services/email.service';
+import { startConsumer } from '../utils/kafka';
+import { logger } from '../utils/logger';
+import { cache } from '../utils/redis';
 
 const emailService = new EmailService();
+const DEDUPE_TTL_SECONDS = 7 * 24 * 60 * 60;
 
-export const initializePaymentConsumer = async () => {
-  const topics = ['payment.success', 'payment.failed', 'payment.pending'];
-  const groupId = 'email-service-group';
+export const handlePaymentEvent = async (payload: unknown, topic: string) => {
+  const event = paymentEventSchema.parse(payload);
+  if (!event.email) return;
 
-  const onMessage: EachMessageHandler = async ({ topic, partition, message }) => {
-    const value = message.value?.toString();
-    if (!value) return;
+  // Events can be delivered more than once
+  const key = `email:event:${event.eventId}`;
+  if (await cache.get(key)) {
+    logger.info({ eventId: event.eventId }, 'duplicate event skipped');
+    return;
+  }
 
-    try {
-      const eventData = JSON.parse(value);
-      const { metadata, status, amount, currency, reference, type } = eventData;
-      const email = metadata?.email;
+  const isDebit = event.type === 'DEBIT';
+  const money = `${event.currency} ${event.amount}`;
+  const reference = `Reference: ${event.reference}`;
 
-      if (!email) {
-        console.log(`Payment event received without email: ${topic}`);
-        return;
-      }
-
-      console.log(`Processing payment notification for ${email}: ${topic}`);
-
-      let subject = '';
-      let text = '';
-
-      switch (topic) {
-        case 'payment.success':
-          subject = type === 'DEBIT' ? 'Wallet Debit Successful' : 'Payment Successful';
-          text = type === 'DEBIT' 
-            ? `Your wallet has been debited with ${currency} ${amount}. Reference: ${reference}`
-            : `Your payment of ${currency} ${amount} was successful. Reference: ${reference}`;
-          break;
-        case 'payment.failed':
-          subject = type === 'DEBIT' ? 'Wallet Debit Failed' : 'Payment Failed';
-          text = type === 'DEBIT'
-            ? `Your wallet debit of ${currency} ${amount} failed. Reference: ${reference}`
-            : `Your payment of ${currency} ${amount} failed. Reference: ${reference}`;
-          break;
-        case 'payment.pending':
-          subject = type === 'DEBIT' ? 'Wallet Debit Pending' : 'Payment Pending';
-          text = `Your payment/debit of ${currency} ${amount} is pending. Reference: ${reference}`;
-          break;
-      }
-
-      await emailService.sendEmail(email, subject, text);
-      console.log(`Email sent to ${email} for transaction ${reference}`);
-    } catch (error: any) {
-      console.error(`Error processing payment notification:`, error.message);
-    }
-  };
-
-  await startConsumer(groupId, topics, onMessage);
+  if (topic === 'payment.success') {
+    await emailService.sendEmail(
+      event.email,
+      isDebit ? 'Wallet Debit Successful' : 'Payment Successful',
+      isDebit
+        ? `Your wallet has been debited with ${money}. ${reference}`
+        : `Your payment of ${money} was successful. ${reference}`,
+    );
+  } else {
+    await emailService.sendEmail(
+      event.email,
+      isDebit ? 'Wallet Debit Failed' : 'Payment Failed',
+      `Your ${isDebit ? 'wallet debit' : 'payment'} of ${money} failed. ${reference}`,
+    );
+  }
+  await cache.set(key, true, DEDUPE_TTL_SECONDS);
 };
+
+export const startPaymentConsumer = () =>
+  startConsumer('email-service-group', ['payment.success', 'payment.failed'], handlePaymentEvent);

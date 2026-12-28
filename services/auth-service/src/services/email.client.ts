@@ -1,62 +1,36 @@
-import axios from 'axios';
+import { env } from '../config/env';
+import { internalClient } from '../utils/internal-client';
+import { CODE_TTL_MINUTES } from '../utils/token.utils';
 
-const EMAIL_SERVICE_URL = process.env.EMAIL_SERVICE_URL || 'http://localhost:3005/api/notifications';
+const greeting = (name?: string | null) => `Hello ${name || 'there'},`;
+const signature = 'Best regards,\nE-commerce Team';
 
 export class EmailClient {
-  /**
-   * Send verification email with code
-   */
-  async sendVerificationEmail(to: string, code: string, name?: string): Promise<void> {
-    try {
-      const subject = 'Verify Your Email Address';
-      const text = `Hello ${name || 'there'},\n\nThank you for registering! Your verification code is: ${code}\n\nThis code will expire in 15 minutes.\n\nIf you didn't request this, please ignore this email.\n\nBest regards,\nE-commerce Team`;
-
-      await axios.post(`${EMAIL_SERVICE_URL}/send`, {
-        to,
-        subject,
-        text,
-      });
-    } catch (error) {
-      console.error('Failed to send verification email:', error);
-      throw new Error('Failed to send verification email');
-    }
+  private async send(to: string, subject: string, text: string): Promise<void> {
+    await internalClient.post(`${env.EMAIL_SERVICE_URL}/internal/notifications/send`, { to, subject, text });
   }
 
-  /**
-   * Send password reset email with code
-   */
-  async sendPasswordResetEmail(to: string, code: string, name?: string): Promise<void> {
-    try {
-      const subject = 'Reset Your Password';
-      const text = `Hello ${name || 'there'},\n\nYou requested to reset your password. Use the code below to reset it:\n\n${code}\n\nThis code will expire in 15 minutes.\n\nIf you didn't request this, please ignore this email.\n\nBest regards,\nE-commerce Team`;
-
-      await axios.post(`${EMAIL_SERVICE_URL}/send`, {
-        to,
-        subject,
-        text,
-      });
-    } catch (error) {
-      console.error('Failed to send password reset email:', error);
-      throw new Error('Failed to send password reset email');
-    }
+  sendVerificationEmail(to: string, code: string, name?: string | null) {
+    return this.send(
+      to,
+      'Verify Your Email Address',
+      `${greeting(name)}\n\nThank you for registering! Your verification code is: ${code}\n\nThis code will expire in ${CODE_TTL_MINUTES} minutes.\n\nIf you didn't request this, please ignore this email.\n\n${signature}`,
+    );
   }
 
-  /**
-   * Send welcome email after verification
-   */
-  async sendWelcomeEmail(to: string, name?: string): Promise<void> {
-    try {
-      const subject = 'Welcome to E-commerce!';
-      const text = `Hello ${name || 'there'},\n\nWelcome to our platform! Your email has been successfully verified.\n\nYou can now enjoy all the features of our e-commerce platform.\n\nBest regards,\nE-commerce Team`;
+  sendPasswordResetEmail(to: string, code: string, name?: string | null) {
+    return this.send(
+      to,
+      'Reset Your Password',
+      `${greeting(name)}\n\nYou requested to reset your password. Use the code below to reset it:\n\n${code}\n\nThis code will expire in ${CODE_TTL_MINUTES} minutes.\n\nIf you didn't request this, please ignore this email.\n\n${signature}`,
+    );
+  }
 
-      await axios.post(`${EMAIL_SERVICE_URL}/send`, {
-        to,
-        subject,
-        text,
-      });
-    } catch (error) {
-      console.error('Failed to send welcome email:', error);
-      // Don't throw error for welcome email
-    }
+  sendWelcomeEmail(to: string, name?: string | null) {
+    return this.send(
+      to,
+      'Welcome to E-commerce!',
+      `${greeting(name)}\n\nWelcome to our platform! Your email has been successfully verified.\n\nYou can now enjoy all the features of our e-commerce platform.\n\n${signature}`,
+    );
   }
 }

@@ -10,6 +10,6 @@ export class CategoryService {
   }
 
   async getCategoryById(id: string) {
-    return prisma.category.findUnique({ where: { id }});
+    return prisma.category.findUnique({ where: { id } });
   }
 }

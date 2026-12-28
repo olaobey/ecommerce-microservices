@@ -1,39 +1,44 @@
 import Redis from 'ioredis';
+import { env } from '../config/env';
+import { logger } from './logger';
 
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-
-const redis = new Redis(redisUrl, {
-  maxRetriesPerRequest: null,
+// Fail fast: a Redis outage must degrade caching, not hang every request.
+const redis = new Redis(env.REDIS_URL, {
+  maxRetriesPerRequest: 1,
+  enableOfflineQueue: false,
+  commandTimeout: 1000,
+  retryStrategy: (attempt) => Math.min(attempt * 200, 5000),
 });
 
-redis.on('connect', () => {
-  console.log('Connected to Redis');
-});
-
-redis.on('error', (error) => {
-  console.error('Redis connection error:', error);
-});
+redis.on('error', (err) => logger.warn({ err }, 'redis error'));
 
 export default redis;
 
-/**
- * Cache utility functions
- */
+/** Best-effort cache: failures are logged and treated as a miss. */
 export const cache = {
-  async get(key: string) {
-    const data = await redis.get(key);
-    return data ? JSON.parse(data) : null;
+  async get<T>(key: string): Promise<T | null> {
+    try {
+      const data = await redis.get(key);
+      return data ? (JSON.parse(data) as T) : null;
+    } catch (err) {
+      logger.warn({ err, key }, 'cache read failed');
+      return null;
+    }
   },
 
-  async set(key: string, value: any, ttlSeconds: number = 3600) {
-    await redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+  async set(key: string, value: unknown, ttlSeconds: number): Promise<void> {
+    try {
+      await redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+    } catch (err) {
+      logger.warn({ err, key }, 'cache write failed');
+    }
   },
 
-  async del(key: string) {
-    await redis.del(key);
+  async del(...keys: string[]): Promise<void> {
+    try {
+      await redis.del(...keys);
+    } catch (err) {
+      logger.warn({ err, keys }, 'cache invalidation failed');
+    }
   },
-
-  async flush() {
-    await redis.flushall();
-  }
 };

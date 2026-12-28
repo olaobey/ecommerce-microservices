@@ -1,225 +1,208 @@
-import * as bcrypt from 'bcryptjs';
-import * as jwt from 'jsonwebtoken';
+import { createHash, randomBytes } from 'crypto';
+import bcrypt from 'bcryptjs';
 import { User } from '@prisma/client';
 import prisma from '../utils/prisma';
-import { RegisterInput, LoginInput, VerifyEmailInput, ForgotPasswordInput, ResetPasswordInput, UserQueryParams } from '../types/auth.types';
+import {
+  ForgotPasswordInput,
+  LoginInput,
+  RegisterInput,
+  ResetPasswordInput,
+  UserQueryParams,
+  VerifyEmailInput,
+} from '../types/auth.types';
+import { AppError } from '../utils/errors';
+import { generateToken } from '../utils/jwt';
+import { logger } from '../utils/logger';
+import redis, { cache } from '../utils/redis';
+import {
+  CODE_TTL_MINUTES,
+  codeExpiry,
+  codeMatches,
+  generateCode,
+  hashCode,
+  MAX_CODE_ATTEMPTS,
+} from '../utils/token.utils';
 import { EmailClient } from './email.client';
-import { generateVerificationCode, generateResetToken, hashToken, isTokenExpired, getTokenExpiry } from '../utils/token.utils';
-import { cache } from '../utils/redis';
 
-const JWT_SECRET = process.env.JWT_SECRET || 'secret';
-const JWT_EXPIRE = process.env.JWT_EXPIRE || '1d';
+const BCRYPT_ROUNDS = 12;
+const RESEND_COOLDOWN_MS = 60 * 1000;
+const OAUTH_CODE_TTL_SECONDS = 60;
+
+const publicUser = (user: User) => ({
+  id: user.id,
+  email: user.email,
+  name: user.name,
+  role: user.role,
+  isVerified: user.isVerified,
+});
+
+/** Runs work after the response so that its duration or failure reveals nothing to the caller. */
+const inBackground = (description: string, work: Promise<unknown>) => {
+  work.catch((err) => logger.error({ err }, `${description} failed`));
+};
+
+const oauthKey = (code: string) => `oauth:code:${createHash('sha256').update(code).digest('hex')}`;
+
+/** True if a code was issued less than a minute ago. */
+const issuedRecently = (expiry: Date | null) =>
+  expiry !== null && expiry.getTime() - CODE_TTL_MINUTES * 60 * 1000 > Date.now() - RESEND_COOLDOWN_MS;
 
 export class AuthService {
-  private emailClient: EmailClient;
-
-  constructor() {
-    this.emailClient = new EmailClient();
-  }
+  private emailClient = new EmailClient();
+  private dummyHash = bcrypt.hash(randomBytes(16).toString('hex'), BCRYPT_ROUNDS);
 
   async register(data: RegisterInput) {
-    const { email, password, name, role } = data;
-
-    const existingUser = await prisma.user.findUnique({ where: { email } });
-    if (existingUser) {
-      throw new Error('User already exists');
+    const { email, password, name } = data;
+    if (await prisma.user.findUnique({ where: { email } })) {
+      throw new AppError(409, 'User already exists');
     }
 
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(password, salt);
-
-    // Generate verification code
-    const verificationCode = generateVerificationCode();
-    const hashedCode = hashToken(verificationCode);
-
+    const code = generateCode();
     const user = await prisma.user.create({
       data: {
         email,
-        password: hashedPassword,
         name,
-        role: role || 'USER',
-        verificationToken: hashedCode,
-        verificationTokenExpiry: getTokenExpiry(15), // 15 minutes
+        password: await bcrypt.hash(password, BCRYPT_ROUNDS),
+        verificationToken: hashCode(code),
+        verificationTokenExpiry: codeExpiry(),
       },
     });
 
-    // Send verification email
-    await this.emailClient.sendVerificationEmail(email, verificationCode, name);
+    // The account exists even if the email fails: the user can ask for another code.
+    inBackground('verification email', this.emailClient.sendVerificationEmail(email, code, name));
 
-    return { 
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        isVerified: user.isVerified,
-      },
+    return {
+      user: publicUser(user),
       message: 'Registration successful. Please check your email for verification code.',
     };
   }
 
-  async verifyEmail(data: VerifyEmailInput) {
-    const { email, code } = data;
-    const hashedCode = hashToken(code);
+  async resendVerification(email: string) {
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (user && !user.isVerified && user.password && !issuedRecently(user.verificationTokenExpiry)) {
+      const code = generateCode();
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { verificationToken: hashCode(code), verificationTokenExpiry: codeExpiry(), verificationAttempts: 0 },
+      });
+      inBackground('verification email', this.emailClient.sendVerificationEmail(email, code, user.name));
+    }
+    return { message: 'If the account exists and is not verified, a new code has been sent' };
+  }
+
+  async verifyEmail({ email, code }: VerifyEmailInput) {
+    const invalid = new AppError(400, 'Invalid or expired verification code');
+
+    // Counting the attempt before comparing keeps parallel guesses within the limit.
+    const { count } = await prisma.user.updateMany({
+      where: {
+        email,
+        isVerified: false,
+        verificationToken: { not: null },
+        verificationTokenExpiry: { gt: new Date() },
+        verificationAttempts: { lt: MAX_CODE_ATTEMPTS },
+      },
+      data: { verificationAttempts: { increment: 1 } },
+    });
+    if (count === 0) throw invalid;
 
     const user = await prisma.user.findUnique({ where: { email } });
-    
-    if (!user) {
-      throw new Error('User not found');
-    }
+    if (!user?.verificationToken || !codeMatches(code, user.verificationToken)) throw invalid;
 
-    if (user.isVerified) {
-      throw new Error('Email already verified');
-    }
-
-    if (!user.verificationToken || user.verificationToken !== hashedCode) {
-      throw new Error('Invalid verification code');
-    }
-
-    if (isTokenExpired(user.verificationTokenExpiry)) {
-      throw new Error('Verification code has expired');
-    }
-
-    // Verify user
     const updatedUser = await prisma.user.update({
       where: { id: user.id },
-      data: {
-        isVerified: true,
-        verificationToken: null,
-        verificationTokenExpiry: null,
-      },
+      data: { isVerified: true, verificationToken: null, verificationTokenExpiry: null, verificationAttempts: 0 },
     });
-
-    // Invalidate user cache
     await cache.del(`user:${user.id}`);
-    await cache.del(`user:email:${user.email}`);
+    inBackground('welcome email', this.emailClient.sendWelcomeEmail(email, user.name));
 
-    // Send welcome email
-    await this.emailClient.sendWelcomeEmail(email, user.name || undefined);
-
-    const token = this.generateToken(updatedUser);
-
-    return { 
-      user: {
-        id: updatedUser.id,
-        email: updatedUser.email,
-        name: updatedUser.name,
-        role: updatedUser.role,
-        isVerified: updatedUser.isVerified,
-      },
-      token,
+    return {
+      user: publicUser(updatedUser),
+      token: generateToken(updatedUser),
       message: 'Email verified successfully',
     };
   }
 
-  async login(data: LoginInput) {
-    const { email, password } = data;
-
+  async login({ email, password }: LoginInput) {
     const user = await prisma.user.findUnique({ where: { email } });
-    if (!user || user.password === null) {
-      throw new Error('Invalid credentials');
-    }
 
+    // Always compare, so that response time does not reveal whether the account exists
+    const isMatch = await bcrypt.compare(password, user?.password ?? (await this.dummyHash));
+    if (!user?.password || !isMatch) {
+      throw new AppError(401, 'Invalid credentials');
+    }
     if (!user.isVerified) {
-      throw new Error('Please verify your email before logging in');
+      throw new AppError(403, 'Please verify your email before logging in', 'EMAIL_NOT_VERIFIED');
     }
 
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) {
-      throw new Error('Invalid credentials');
-    }
-
-    // Update last login
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { lastLogin: new Date() },
-    });
-
-    // Invalidate user cache on login to refresh lastLogin in cache if needed, 
-    // or just let it expire. Since it's frequent, maybe don't cache lastLogin specifically if not needed.
-    // However, for consistency:
+    await prisma.user.update({ where: { id: user.id }, data: { lastLogin: new Date() } });
     await cache.del(`user:${user.id}`);
-    await cache.del(`user:email:${user.email}`);
 
-    const token = this.generateToken(user);
-
-    return { 
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        isVerified: user.isVerified,
-      },
-      token,
-    };
+    return { user: publicUser(user), token: generateToken(user) };
   }
 
-  async forgotPassword(data: ForgotPasswordInput) {
-    const { email } = data;
-
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) {
-      // Don't reveal if user exists
-      return { message: 'If the email exists, a password reset link has been sent' };
-    }
-
-    // Generate reset code
-    const resetCode = generateVerificationCode();
-    const hashedCode = hashToken(resetCode);
-
-    await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        resetPasswordCode: hashedCode,
-        resetPasswordExpiry: getTokenExpiry(15), // 15 minutes
-      },
-    });
-
-    // Send reset email
-    await this.emailClient.sendPasswordResetEmail(email, resetCode, user.name || undefined);
-
+  async forgotPassword({ email }: ForgotPasswordInput) {
+    inBackground('password reset request', this.issueResetCode(email));
     return { message: 'If the email exists, a password reset code has been sent' };
   }
 
-  async resetPassword(data: ResetPasswordInput) {
-    const { email, code, newPassword } = data;
-    const hashedCode = hashToken(code);
+  private async issueResetCode(email: string) {
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user || issuedRecently(user.resetPasswordExpiry)) return;
 
-    const user = await prisma.user.findUnique({
-      where: { email },
+    const code = generateCode();
+    await prisma.user.update({
+      where: { id: user.id },
+      data: { resetPasswordCode: hashCode(code), resetPasswordExpiry: codeExpiry(), resetPasswordAttempts: 0 },
     });
+    await this.emailClient.sendPasswordResetEmail(email, code, user.name);
+  }
 
-    if (!user) {
-       throw new Error('User not found');
-    }
+  async resetPassword({ email, code, newPassword }: ResetPasswordInput) {
+    const invalid = new AppError(400, 'Invalid or expired reset code');
 
-    if (!user.resetPasswordCode || user.resetPasswordCode !== hashedCode) {
-      throw new Error('Invalid or expired reset code');
-    }
+    const { count } = await prisma.user.updateMany({
+      where: {
+        email,
+        resetPasswordCode: { not: null },
+        resetPasswordExpiry: { gt: new Date() },
+        resetPasswordAttempts: { lt: MAX_CODE_ATTEMPTS },
+      },
+      data: { resetPasswordAttempts: { increment: 1 } },
+    });
+    if (count === 0) throw invalid;
 
-    if (isTokenExpired(user.resetPasswordExpiry)) {
-      throw new Error('Reset code has expired');
-    }
-
-    // Hash new password
-    const salt = await bcrypt.genSalt(10);
-    const hashedPassword = await bcrypt.hash(newPassword, salt);
+    const user = await prisma.user.findUnique({ where: { email } });
+    if (!user?.resetPasswordCode || !codeMatches(code, user.resetPasswordCode)) throw invalid;
 
     await prisma.user.update({
       where: { id: user.id },
       data: {
-        password: hashedPassword,
+        password: await bcrypt.hash(newPassword, BCRYPT_ROUNDS),
+        // Receiving the code proves ownership of the address
+        isVerified: true,
         resetPasswordCode: null,
         resetPasswordExpiry: null,
+        resetPasswordAttempts: 0,
       },
     });
-
-    // Invalidate user cache
     await cache.del(`user:${user.id}`);
-    await cache.del(`user:email:${user.email}`);
 
     return { message: 'Password reset successfully' };
+  }
+
+  /** Issues a short-lived, single-use code so that the access token never appears in a URL. */
+  async createOAuthCode(userId: string): Promise<string> {
+    const code = randomBytes(32).toString('base64url');
+    await redis.set(oauthKey(code), userId, 'EX', OAUTH_CODE_TTL_SECONDS);
+    return code;
+  }
+
+  async exchangeOAuthCode(code: string) {
+    const userId = await redis.getdel(oauthKey(code));
+    const user = userId && (await prisma.user.findUnique({ where: { id: userId } }));
+    if (!user) throw new AppError(400, 'Invalid or expired code');
+    return { user: publicUser(user), token: generateToken(user) };
   }
 
   async getUserById(userId: string) {
@@ -228,11 +211,11 @@ export class AuthService {
 
     const user = await prisma.user.findUnique({
       where: { id: userId },
-      select: { 
-        id: true, 
-        email: true, 
-        name: true, 
-        role: true, 
+      select: {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
         isVerified: true,
         lastLogin: true,
         createdAt: true,
@@ -246,13 +229,11 @@ export class AuthService {
     return user;
   }
 
-  async getAllUsers(params: UserQueryParams = {}) {
-    const { page = 1, limit = 10, role, isVerified } = params;
+  async getAllUsers(params: UserQueryParams) {
+    const { page, limit, role, isVerified } = params;
     const skip = (page - 1) * limit;
 
-    const where: any = {};
-    if (role) where.role = role;
-    if (isVerified !== undefined) where.isVerified = isVerified;
+    const where = { role, isVerified };
 
     const [users, total] = await Promise.all([
       prisma.user.findMany({
@@ -285,33 +266,27 @@ export class AuthService {
   }
 
   async getMetrics() {
-    const [
-      totalUsers,
-      verifiedUsers,
-      unverifiedUsers,
-      adminUsers,
-      recentRegistrations,
-      recentLogins,
-    ] = await Promise.all([
-      prisma.user.count(),
-      prisma.user.count({ where: { isVerified: true } }),
-      prisma.user.count({ where: { isVerified: false } }),
-      prisma.user.count({ where: { role: 'ADMIN' } }),
-      prisma.user.count({
-        where: {
-          createdAt: {
-            gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // Last 7 days
+    const [totalUsers, verifiedUsers, unverifiedUsers, adminUsers, recentRegistrations, recentLogins] =
+      await Promise.all([
+        prisma.user.count(),
+        prisma.user.count({ where: { isVerified: true } }),
+        prisma.user.count({ where: { isVerified: false } }),
+        prisma.user.count({ where: { role: 'ADMIN' } }),
+        prisma.user.count({
+          where: {
+            createdAt: {
+              gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // Last 7 days
+            },
           },
-        },
-      }),
-      prisma.user.count({
-        where: {
-          lastLogin: {
-            gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // Last 7 days
+        }),
+        prisma.user.count({
+          where: {
+            lastLogin: {
+              gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000), // Last 7 days
+            },
           },
-        },
-      }),
-    ]);
+        }),
+      ]);
 
     return {
       totalUsers,
@@ -323,11 +298,5 @@ export class AuthService {
       recentRegistrations,
       recentLogins,
     };
-  }
-
-  private generateToken(user: User) {
-    return jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, {
-      expiresIn: JWT_EXPIRE as jwt.SignOptions['expiresIn'],
-    });
   }
 }
