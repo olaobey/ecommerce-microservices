@@ -10,6 +10,7 @@ import { recordPaymentEvent } from './events';
 import { getGateway } from './gateways/gateway.factory';
 import { GatewayResult } from './gateways/types';
 import { getOrder } from './order.client';
+import { RefundService } from './refund.service';
 
 const CURRENCY = 'NGN';
 
@@ -32,6 +33,8 @@ export const toPublicTransaction = (t: Transaction) => ({
 });
 
 export class PaymentService {
+  private refunds = new RefundService();
+
   async initializePayment(userId: string, input: InitializePaymentInput) {
     const charge = await this.resolveCharge(userId, input);
     switch (input.paymentMethod) {
@@ -78,20 +81,20 @@ export class PaymentService {
 
   private async startGatewayPayment(userId: string, input: InitializePaymentInput, charge: Charge) {
     const gateway = getGateway(input.paymentMethod);
-    const prefix = gateway.name === 'PAYSTACK' ? 'PSK' : 'FLW';
+    const prefix = { PAYSTACK: 'PSK', FLUTTERWAVE: 'FLW', INTERSWITCH: 'ISW' }[gateway.name as string];
 
     // Saved first, so that a webhook can never arrive for an unknown payment
     const transaction = await prisma.transaction.create({
       data: { ...this.newTransaction(userId, input, charge, `${prefix}-${randomUUID()}`), type: 'CREDIT' },
     });
     try {
-      const { authorizationUrl } = await gateway.initialize({
+      const checkout = await gateway.initialize({
         reference: transaction.reference,
         ...charge,
         email: input.email,
         description: transaction.description ?? undefined,
       });
-      return { reference: transaction.reference, authorizationUrl };
+      return { reference: transaction.reference, ...checkout };
     } catch (err) {
       await prisma.transaction.update({ where: { id: transaction.id }, data: { status: 'FAILED' } });
       throw err;
@@ -153,20 +156,31 @@ export class PaymentService {
     if (!transaction || (transaction.userId !== user.id && user.role !== 'ADMIN')) {
       throw new AppError(404, 'Transaction not found');
     }
-    const external = transaction.paymentMethod === 'PAYSTACK' || transaction.paymentMethod === 'FLUTTERWAVE';
-    if (transaction.status === 'COMPLETED' || !external) return transaction;
+    const external = transaction.paymentMethod !== 'WALLET' && transaction.paymentMethod !== 'BANK_TRANSFER';
+    const settled = transaction.status === 'COMPLETED' || transaction.status === 'CANCELLED';
+    if (settled || !external) return transaction;
 
-    const result = await getGateway(transaction.paymentMethod).verify(reference);
+    const result = await getGateway(transaction.paymentMethod).verify(reference, transaction.amount);
     return (await this.settle(transaction.paymentMethod, { ...result, reference })) ?? transaction;
   }
 
   async handleWebhook(gatewayName: string, rawBody: Buffer, headers: IncomingHttpHeaders) {
     const gateway = getGateway(gatewayName.toUpperCase());
-    const result = await gateway.parseWebhook(rawBody, headers);
-    if (!result) return;
-    if (!(await this.settle(gateway.name, result))) {
-      logger.warn({ reference: result.reference, gateway: gateway.name }, 'webhook for an unknown transaction');
+    const event = gateway.parseWebhook(rawBody, headers);
+    if (!event) return;
+    if (event.type === 'refund') {
+      await this.refunds.syncByReference(event.reference, gateway.name);
+      return;
     }
+
+    const transaction = await prisma.transaction.findUnique({ where: { reference: event.reference } });
+    if (!transaction || transaction.paymentMethod !== gateway.name) {
+      logger.warn({ reference: event.reference, gateway: gateway.name }, 'webhook for an unknown transaction');
+      return;
+    }
+    if (transaction.status === 'COMPLETED') return;
+    const result = event.payment ?? (await gateway.verify(event.reference, transaction.amount));
+    await this.settle(gateway.name, { ...result, reference: event.reference });
   }
 
   /**
@@ -202,7 +216,7 @@ export class PaymentService {
           'amount received does not match the transaction, manual review needed',
         );
         await tx.transaction.updateMany({
-          where: { id: transaction.id, status: { not: 'COMPLETED' } },
+          where: { id: transaction.id, status: { in: ['PENDING', 'PROCESSING', 'FAILED'] } },
           data: {
             status: 'PROCESSING',
             externalRef: result.externalRef,

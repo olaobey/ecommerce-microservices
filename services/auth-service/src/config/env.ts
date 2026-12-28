@@ -16,7 +16,8 @@ const schema = z.object({
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().default('redis://localhost:6379'),
   JWT_SECRET: z.string().min(32, 'must be at least 32 characters'),
-  JWT_EXPIRE: z.string().default('1d'),
+  JWT_EXPIRE: z.string().default('15m'),
+  REFRESH_TOKEN_DAYS: z.coerce.number().int().positive().default(30),
   INTERNAL_SERVICE_TOKEN: z.string().min(32, 'must be at least 32 characters'),
   EMAIL_SERVICE_URL: z.string().url().default('http://localhost:3005'),
   /** Public address of the API gateway, used for OAuth callbacks */

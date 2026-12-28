@@ -12,11 +12,12 @@ const main = async () => {
     password: process.env.ADMIN_PASSWORD,
   });
   const hash = await bcrypt.hash(password, 12);
-  await prisma.user.upsert({
+  const { id } = await prisma.user.upsert({
     where: { email },
     create: { email, password: hash, role: 'ADMIN', isVerified: true },
     update: { password: hash, role: 'ADMIN', isVerified: true },
   });
+  await prisma.refreshToken.deleteMany({ where: { userId: id } });
   console.log(`Administrator ready: ${email}`);
 };
 

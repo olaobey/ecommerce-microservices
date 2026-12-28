@@ -2,13 +2,29 @@ import { PaymentMethod, Prisma } from '@prisma/client';
 import { IncomingHttpHeaders } from 'http';
 import { env } from '../../config/env';
 import { AppError } from '../../utils/errors';
-import { gatewayClient, gatewayError, requireSecret, safeEqual } from './http';
-import { GatewayResult, InitializeInput, PaymentGateway } from './types';
+import { gatewayClient, gatewayError, refundError, requireSecret, safeEqual } from './http';
+import {
+  GatewayResult,
+  InitializeInput,
+  PaymentGateway,
+  RefundInput,
+  RefundRejected,
+  RefundResult,
+  WebhookEvent,
+} from './types';
 
 const BASE_URL = 'https://api.flutterwave.com/v3';
 const authorization = () => ({
   Authorization: `Bearer ${requireSecret('Flutterwave', env.FLUTTERWAVE_SECRET_KEY)}`,
 });
+
+const toRefundResult = (data: any): RefundResult => {
+  const status = String(data?.status ?? '');
+  return {
+    status: status.startsWith('completed') ? 'success' : status.startsWith('failed') ? 'failed' : 'pending',
+    externalRef: data?.id?.toString(),
+  };
+};
 
 export class FlutterwaveGateway implements PaymentGateway {
   readonly name = PaymentMethod.FLUTTERWAVE;
@@ -56,15 +72,43 @@ export class FlutterwaveGateway implements PaymentGateway {
     }
   }
 
-  async parseWebhook(rawBody: Buffer, headers: IncomingHttpHeaders): Promise<GatewayResult | null> {
+  parseWebhook(rawBody: Buffer, headers: IncomingHttpHeaders): WebhookEvent | null {
     const expected = requireSecret('Flutterwave', env.FLUTTERWAVE_WEBHOOK_HASH);
     if (!safeEqual(String(headers['verif-hash'] ?? ''), expected)) {
       throw new AppError(401, 'Invalid webhook signature');
     }
-    const payload = JSON.parse(rawBody.toString('utf8'));
-    const reference = payload.data?.tx_ref;
-    if (typeof reference !== 'string') return null;
-    // The hash is a fixed password and does not cover the body, so ask the API what really happened.
-    return this.verify(reference);
+    // The hash is a fixed password and does not cover the body, so only the reference is
+    // used and the caller asks the API what really happened. Refunds are polled instead.
+    const reference = JSON.parse(rawBody.toString('utf8')).data?.tx_ref;
+    return typeof reference === 'string' ? { type: 'payment', reference } : null;
+  }
+
+  async refund({ paymentExternalRef, amount, refundReference }: RefundInput): Promise<RefundResult> {
+    const headers = authorization();
+    if (!paymentExternalRef) throw new RefundRejected('The Flutterwave transaction ID is unknown');
+    try {
+      const { data } = await gatewayClient.post(
+        `${BASE_URL}/transactions/${encodeURIComponent(paymentExternalRef)}/refund`,
+        { amount: amount.toNumber(), comments: refundReference },
+        { headers },
+      );
+      return toRefundResult(data.data);
+    } catch (err) {
+      throw refundError('Flutterwave', err);
+    }
+  }
+
+  async findRefund({ refundExternalRef }: RefundInput): Promise<RefundResult | null> {
+    // Without an ID there is nothing to look up: an administrator has to check the dashboard
+    if (!refundExternalRef) return { status: 'pending' };
+    const headers = authorization();
+    try {
+      const { data } = await gatewayClient.get(`${BASE_URL}/refunds/${encodeURIComponent(refundExternalRef)}`, {
+        headers,
+      });
+      return toRefundResult(data.data);
+    } catch (err) {
+      throw gatewayError('Flutterwave', err);
+    }
   }
 }

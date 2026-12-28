@@ -4,6 +4,7 @@
   "description": "Tooling shared by all services. Each service has its own package.json.",
   "scripts": {
     "lint": "eslint services",
+    "test:e2e": "node tests/e2e/smoke.mjs",
     "format": "prettier --write \"services/*/{src,tests}/**/*.ts\""
   },
   "devDependencies": {

@@ -30,6 +30,14 @@ export const handlePaymentEvent = async (payload: unknown, topic: string) => {
         ? `Your wallet has been debited with ${money}. ${reference}`
         : `Your payment of ${money} was successful. ${reference}`,
     );
+  } else if (topic === 'payment.refunded') {
+    await emailService.sendEmail(
+      event.email,
+      'Refund Processed',
+      event.destination === 'WALLET'
+        ? `${money} has been returned to your wallet. ${reference}`
+        : `We have refunded ${money} to your original payment method. Your bank may need up to 10 business days to show it. ${reference}`,
+    );
   } else {
     await emailService.sendEmail(
       event.email,
@@ -41,4 +49,4 @@ export const handlePaymentEvent = async (payload: unknown, topic: string) => {
 };
 
 export const startPaymentConsumer = () =>
-  startConsumer('email-service-group', ['payment.success', 'payment.failed'], handlePaymentEvent);
+  startConsumer('email-service-group', ['payment.success', 'payment.failed', 'payment.refunded'], handlePaymentEvent);

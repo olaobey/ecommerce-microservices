@@ -1,0 +1,59 @@
+groups:
+  - name: money
+    rules:
+      - alert: PaymentIssuesOpen
+        expr: max(order_payment_issues_open) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} payment(s) could not be applied to an order"
+          action: "GET /api/orders/payment-issues, then refund with POST /api/payments/refunds"
+      - alert: PaymentsNeedReview
+        expr: max(payment_review_pending) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} payment(s) arrived with the wrong amount or currency"
+      - alert: RefundsStuck
+        expr: max(payment_refunds_stuck) > 0
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $value }} refund(s) have been processing for more than 3 days"
+          action: "Check the provider's dashboard, then POST /api/payments/refunds/:id/resolve"
+      - alert: PaymentEventsNotSent
+        expr: max(payment_outbox_pending) > 20
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $value }} payment events are waiting for Kafka, so paid orders are not updated"
+      - alert: DeadLetters
+        expr: sum by (job, instance, topic) (increase(kafka_dead_letters_total[15m])) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} could not process a {{ $labels.topic }} message"
+          action: "Fix the cause, then run npm run dlq:replay in that service"
+
+  - name: availability
+    rules:
+      - alert: ServiceDown
+        expr: up{job="services"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} is down"
+      - alert: HighErrorRate
+        expr: >-
+          sum by (instance) (rate(http_request_duration_seconds_count{status=~"5.."}[5m]))
+          / sum by (instance) (rate(http_request_duration_seconds_count[5m])) > 0.05
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "More than 5% of requests to {{ $labels.instance }} fail"
+      - alert: SlowRequests
+        expr: >-
+          histogram_quantile(0.95, sum by (instance, le) (rate(http_request_duration_seconds_bucket[5m]))) > 2
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "5% of requests to {{ $labels.instance }} take longer than 2 seconds"

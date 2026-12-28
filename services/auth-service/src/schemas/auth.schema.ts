@@ -36,3 +36,5 @@ export const listUsersSchema = z.object({
       .optional(),
   }),
 });
+
+export const refreshTokenSchema = z.object({ body: z.object({ refreshToken: z.string().min(20).max(200) }) });

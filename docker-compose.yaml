@@ -6,6 +6,7 @@ x-jwt-secret: &jwt-secret ${JWT_SECRET:?Set JWT_SECRET in .env (openssl rand -he
 x-common: &common
   NODE_ENV: production
   LOG_LEVEL: ${LOG_LEVEL:-info}
+  OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
   INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?Set INTERNAL_SERVICE_TOKEN in .env (openssl rand -hex 32)}
 
 services:
@@ -126,7 +127,8 @@ services:
       <<: *common
       DATABASE_URL: postgresql://${AUTH_DB_USER:-postgres}:${AUTH_DB_PASSWORD:-postgres}@auth-db:5432/${AUTH_DB_NAME:-auth_db}?schema=public
       JWT_SECRET: *jwt-secret
-      JWT_EXPIRE: ${JWT_EXPIRE:-1d}
+      JWT_EXPIRE: ${JWT_EXPIRE:-15m}
+      REFRESH_TOKEN_DAYS: ${REFRESH_TOKEN_DAYS:-30}
       REDIS_URL: redis://redis:6379
       EMAIL_SERVICE_URL: http://email-service:3005
       PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:3000}
@@ -186,11 +188,18 @@ services:
       <<: *common
       DATABASE_URL: postgresql://${PAYMENT_DB_USER:-postgres}:${PAYMENT_DB_PASSWORD:-postgres}@payment-db:5432/${PAYMENT_DB_NAME:-payment_db}?schema=public
       JWT_SECRET: *jwt-secret
+      REDIS_URL: redis://redis:6379
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-http://localhost:3000}
       KAFKA_BROKERS: kafka:29092
       ORDER_SERVICE_URL: http://order-service:3003
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
       LOGO_URL: ${LOGO_URL:-}
       PAYSTACK_SECRET_KEY: ${PAYSTACK_SECRET_KEY:-}
+      PAYSTACK_WEBHOOK_SECRET: ${PAYSTACK_WEBHOOK_SECRET:-}
+      INTERSWITCH_MERCHANT_CODE: ${INTERSWITCH_MERCHANT_CODE:-}
+      INTERSWITCH_PAY_ITEM_ID: ${INTERSWITCH_PAY_ITEM_ID:-}
+      INTERSWITCH_WEBHOOK_SECRET: ${INTERSWITCH_WEBHOOK_SECRET:-}
+      INTERSWITCH_MODE: ${INTERSWITCH_MODE:-test}
       FLUTTERWAVE_SECRET_KEY: ${FLUTTERWAVE_SECRET_KEY:-}
       FLUTTERWAVE_WEBHOOK_HASH: ${FLUTTERWAVE_WEBHOOK_HASH:-}
       BANK_NAME: ${BANK_NAME:-}
@@ -198,6 +207,8 @@ services:
       BANK_ACCOUNT_NAME: ${BANK_ACCOUNT_NAME:-}
     depends_on:
       payment-db:
+        condition: service_healthy
+      redis:
         condition: service_healthy
       kafka:
         condition: service_healthy
@@ -228,6 +239,7 @@ services:
     environment:
       NODE_ENV: production
       LOG_LEVEL: ${LOG_LEVEL:-info}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
       REDIS_URL: redis://redis:6379
       AUTH_SERVICE_URL: http://auth-service:3001
       PRODUCT_SERVICE_URL: http://product-service:3002

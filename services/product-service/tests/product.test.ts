@@ -125,3 +125,34 @@ describe('uploads', () => {
     expect(res.status).toBe(503);
   });
 });
+
+describe('listing', () => {
+  it('has pages, search and a category filter, and hides inactive products', async () => {
+    const category = await request(app).post('/api/categories').set(admin).send({ name: 'Books' });
+    const books = category.body.data.category.id;
+    for (const [name, isActive] of [
+      ['Blue book', true],
+      ['Red book', true],
+      ['Hidden book', false],
+    ] as const) {
+      await request(app)
+        .post('/api/products')
+        .set(admin)
+        .send({ name, isActive, price: 5, stock: 1, categoryId: books })
+        .expect(201);
+    }
+    const list = async (query: string, headers = {}) =>
+      (await request(app).get(`/api/products?categoryId=${books}${query}`).set(headers).expect(200)).body.data;
+
+    expect((await list('&limit=1')).pagination).toEqual({ page: 1, limit: 1, total: 2, totalPages: 2 });
+    expect((await list('&search=BLUE')).products.map((p: any) => p.name)).toEqual(['Blue book']);
+
+    await request(app).get('/api/products?includeInactive=true').expect(401);
+    await request(app).get('/api/products?includeInactive=true').set(user).expect(403);
+    const all = await list('&includeInactive=true', admin);
+    expect(all.products).toHaveLength(3);
+    const hidden = all.products.find((p: any) => !p.isActive);
+    await request(app).get(`/api/products/${hidden.id}`).expect(404);
+    await request(app).get('/api/products?limit=1000').expect(400);
+  });
+});

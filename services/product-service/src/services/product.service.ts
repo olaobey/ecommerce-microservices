@@ -1,4 +1,5 @@
-import { Product } from '@prisma/client';
+import { Prisma, Product } from '@prisma/client';
+import { ListProductsQuery } from '../schemas/product.schema';
 import { CreateProductInput, UpdateProductInput } from '../types/product.types';
 import { AppError } from '../utils/errors';
 import prisma from '../utils/prisma';
@@ -16,29 +17,43 @@ export class ProductService {
 
   async createProduct(data: CreateProductInput) {
     const product = await prisma.product.create({ data });
-    await cache.del('products:all');
     return toResponse(product);
   }
 
-  async getProducts() {
-    const cached = await cache.get<ProductResponse[]>('products:all');
-    if (cached) return cached;
-
-    const products = (await prisma.product.findMany({ orderBy: { createdAt: 'desc' } })).map(toResponse);
-    await cache.set('products:all', products, CACHE_TTL_SECONDS);
-    return products;
+  async getProducts({ page, limit, categoryId, search, includeInactive }: ListProductsQuery) {
+    const where: Prisma.ProductWhereInput = {
+      ...(!includeInactive && { isActive: true }),
+      categoryId,
+      ...(search && { name: { contains: search, mode: 'insensitive' } }),
+    };
+    const [products, total] = await Promise.all([
+      prisma.product.findMany({
+        where,
+        // The ID makes the order stable when several products share a timestamp
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.product.count({ where }),
+    ]);
+    return {
+      products: products.map(toResponse),
+      pagination: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    };
   }
 
+  /** Inactive products are hidden, exactly as if they did not exist. */
   async getProductById(id: string) {
-    const cached = await cache.get<ProductResponse>(`product:${id}`);
-    if (cached) return cached;
-
-    const product = await prisma.product.findUnique({ where: { id } });
-    if (!product) throw new AppError(404, 'Product not found');
-
-    const response = toResponse(product);
-    await cache.set(`product:${id}`, response, CACHE_TTL_SECONDS);
-    return response;
+    let product = await cache.get<ProductResponse>(`product:${id}`);
+    if (!product) {
+      const stored = await prisma.product.findUnique({ where: { id } });
+      if (stored) {
+        product = toResponse(stored);
+        await cache.set(`product:${id}`, product, CACHE_TTL_SECONDS);
+      }
+    }
+    if (!product?.isActive) throw new AppError(404, 'Product not found');
+    return product;
   }
 
   async updateProduct(id: string, data: UpdateProductInput) {
@@ -46,7 +61,7 @@ export class ProductService {
     if (!current) throw new AppError(404, 'Product not found');
 
     const updated = await prisma.product.update({ where: { id }, data });
-    await cache.del(`product:${id}`, 'products:all');
+    await cache.del(`product:${id}`);
 
     // Images are removed only once the database no longer refers to them
     await this.imageService.deleteImages(current.images.filter((image) => !updated.images.includes(image)));
@@ -55,7 +70,7 @@ export class ProductService {
 
   async deleteProduct(id: string) {
     const deleted = await prisma.product.delete({ where: { id } });
-    await cache.del(`product:${id}`, 'products:all');
+    await cache.del(`product:${id}`);
     await this.imageService.deleteImages(deleted.images);
   }
 }

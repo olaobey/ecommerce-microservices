@@ -1,9 +1,11 @@
 import { Request, Response } from 'express';
 import { AuthService } from '../services/auth.service';
+import { SessionService } from '../services/session.service';
 import { UserQueryParams } from '../types/auth.types';
 import { AppError } from '../utils/errors';
 
 const authService = new AuthService();
+const sessions = new SessionService();
 
 const ok = (res: Response, data: unknown, status = 200) => res.status(status).json({ status: 'success', data });
 
@@ -25,6 +27,18 @@ export const createOAuthCode = (userId: string) => authService.createOAuthCode(u
 
 export const exchangeOAuthCode = async (req: Request, res: Response) =>
   ok(res, await authService.exchangeOAuthCode(req.body.code));
+
+export const refresh = async (req: Request, res: Response) => ok(res, await sessions.refresh(req.body.refreshToken));
+
+export const logout = async (req: Request, res: Response) => {
+  await sessions.revoke(req.body.refreshToken);
+  res.status(204).send();
+};
+
+export const logoutAll = async (req: Request, res: Response) => {
+  await sessions.revokeAll(req.user!.id);
+  res.status(204).send();
+};
 
 const sendUser = async (id: string, res: Response) => {
   const user = await authService.getUserById(id);

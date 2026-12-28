@@ -9,7 +9,8 @@ export const createOrder = async (req: Request, res: Response) => {
 };
 
 export const getOrders = async (req: Request, res: Response) => {
-  res.status(200).json({ status: 'success', data: { orders: await orderService.getOrders(req.user!.id) } });
+  const { page, limit } = req.query as unknown as { page: number; limit: number };
+  res.status(200).json({ status: 'success', data: await orderService.getOrders(req.user!.id, page, limit) });
 };
 
 export const getOrderById = async (req: Request, res: Response) => {
@@ -26,8 +27,9 @@ export const updateOrder = async (req: Request, res: Response) => {
   res.json({ status: 'success', data: { order } });
 };
 
-export const getPaymentIssues = async (_req: Request, res: Response) => {
-  res.json({ status: 'success', data: { issues: await orderService.listPaymentIssues() } });
+export const getPaymentIssues = async (req: Request, res: Response) => {
+  const query = req.query as unknown as { status: 'open' | 'resolved' | 'all'; page: number; limit: number };
+  res.json({ status: 'success', data: await orderService.listPaymentIssues(query.status, query.page, query.limit) });
 };
 
 export const getPaymentDetails = async (req: Request, res: Response) => {

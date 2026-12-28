@@ -4,6 +4,7 @@ import { startPaymentConsumer } from './consumers/payment.consumer';
 import { OrderService } from './services/order.service';
 import { disconnectProducer } from './utils/kafka';
 import { logger } from './utils/logger';
+import { observedGauge } from './utils/metrics';
 import prisma from './utils/prisma';
 import redis from './utils/redis';
 import { registerShutdown } from './utils/shutdown';
@@ -12,6 +13,10 @@ const MAINTENANCE_INTERVAL_MS = 60_000;
 
 const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'order-service started'));
 const consumer = startPaymentConsumer();
+
+observedGauge('order_payment_issues_open', 'Payments that could not be applied and are not refunded yet', () =>
+  prisma.paymentIssue.count({ where: { resolvedAt: null } }),
+);
 
 const orderService = new OrderService();
 let running = false;

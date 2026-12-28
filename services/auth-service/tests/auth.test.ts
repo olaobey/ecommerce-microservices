@@ -118,6 +118,53 @@ describe('password reset', () => {
   });
 });
 
+describe('sessions', () => {
+  const login = async (email: string) => (await post('/login', { email, password }).expect(200)).body.data;
+  const me = (token: string) => request(app).get('/api/auth/me').set('Authorization', `Bearer ${token}`);
+  const age = (email: string) =>
+    prisma.refreshToken.updateMany({
+      where: { user: { email }, usedAt: { not: null } },
+      data: { usedAt: new Date(Date.now() - 60_000) },
+    });
+
+  it('renew with a single-use token and end when an old token is replayed', async () => {
+    const email = 'session@x.com';
+    await createVerified(email);
+    const { refreshToken, expiresIn } = await login(email);
+    expect(expiresIn).toBe(900);
+    const results = await Promise.all([1, 2, 3].map(() => post('/refresh', { refreshToken })));
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409, 409]);
+    const next = results.find((r) => r.status === 200)!.body.data;
+    await me(next.token).expect(200);
+
+    await age(email);
+    await post('/refresh', { refreshToken }).expect(401);
+    await post('/refresh', { refreshToken: next.refreshToken }).expect(401);
+  });
+
+  it('end on logout without touching other devices', async () => {
+    const [phone, laptop] = [await login('session@x.com'), await login('session@x.com')];
+    await post('/logout', { refreshToken: phone.refreshToken }).expect(204);
+    await post('/refresh', { refreshToken: phone.refreshToken }).expect(401);
+    await post('/refresh', { refreshToken: laptop.refreshToken }).expect(200);
+  });
+
+  it('all end at once after a password reset or "log out everywhere"', async () => {
+    const email = 'session@x.com';
+    const before = await login(email);
+    delete sent[email];
+    await post('/forgot-password', { email });
+    await post('/reset-password', { email, code: await waitForCode(email), newPassword: password }).expect(200);
+    await me(before.token).expect(401);
+    await post('/refresh', { refreshToken: before.refreshToken }).expect(401);
+
+    const after = await login(email);
+    await me(after.token).expect(200);
+    await request(app).post('/api/auth/logout-all').set('Authorization', `Bearer ${after.token}`).expect(204);
+    await me(after.token).expect(401);
+  });
+});
+
 describe('OAuth', () => {
   const profile = { provider: 'google' as const, providerId: 'g1', emailVerified: true };
 

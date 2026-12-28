@@ -54,7 +54,7 @@ describe('message processing', () => {
     expect(handler).toHaveBeenCalledTimes(3);
     await processMessage('t', raw('not json'), handler, undefined, noDelay);
     expect(handler).toHaveBeenCalledTimes(3);
-    expect(send.mock.calls.map(([m]) => m.topic)).toEqual(['t.dlq', 't.dlq']);
+    expect(send.mock.calls.map(([m]) => m.topic)).toEqual(['t.email-service.dlq', 't.email-service.dlq']);
   });
 
   it('reports failure when the message cannot be parked, so that Kafka redelivers it', async () => {

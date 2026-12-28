@@ -138,15 +138,15 @@ describe('cancelling', () => {
 describe('payment events', () => {
   it('pay the order once, however often they are delivered', async () => {
     const { id } = await createOrder();
-    await Promise.all([1, 2, 3].map(() => handlePaymentEvent(event(id))));
+    await Promise.all([1, 2, 3].map(() => handlePaymentEvent(event(id), 'payment.success')));
     expect(await find(id)).toMatchObject({ status: 'PAID', paymentReference: `ref-${id}` });
     expect(await issues(id)).toHaveLength(0);
   });
 
   it('do not pay an order with too little money or the wrong currency', async () => {
     const { id } = await createOrder();
-    await handlePaymentEvent(event(id, { amount: '1.00' }));
-    await handlePaymentEvent(event(id, { currency: 'KES', reference: `kes-${id}` }));
+    await handlePaymentEvent(event(id, { amount: '1.00' }), 'payment.success');
+    await handlePaymentEvent(event(id, { currency: 'KES', reference: `kes-${id}` }), 'payment.success');
     expect((await find(id))!.status).toBe('PENDING');
     expect((await issues(id)).map((i) => i.reason)).toEqual(['AMOUNT_MISMATCH', 'AMOUNT_MISMATCH']);
   });
@@ -154,28 +154,57 @@ describe('payment events', () => {
   it('record money that arrives for a cancelled or already paid order', async () => {
     const cancelled = await createOrder();
     await service.cancelOrder(cancelled.id, 'alice');
-    await handlePaymentEvent(event(cancelled.id));
-    await handlePaymentEvent(event(cancelled.id));
+    await handlePaymentEvent(event(cancelled.id), 'payment.success');
+    await handlePaymentEvent(event(cancelled.id), 'payment.success');
     expect((await find(cancelled.id))!.status).toBe('CANCELLED');
     expect((await issues(cancelled.id)).map((i) => i.reason)).toEqual(['ORDER_CANCELLED']);
 
     const paid = await createOrder();
-    await handlePaymentEvent(event(paid.id));
-    await handlePaymentEvent(event(paid.id, { reference: `second-${paid.id}` }));
+    await handlePaymentEvent(event(paid.id), 'payment.success');
+    await handlePaymentEvent(event(paid.id, { reference: `second-${paid.id}` }), 'payment.success');
     expect((await issues(paid.id)).map((i) => i.reason)).toEqual(['ORDER_PAID']);
   });
 
   it('ignore wallet top-ups and reject malformed messages', async () => {
     const { id } = await createOrder();
-    await handlePaymentEvent(event(id, { purpose: 'TOP_UP' }));
+    await handlePaymentEvent(event(id, { purpose: 'TOP_UP' }), 'payment.success');
     expect((await find(id))!.status).toBe('PENDING');
-    await expect(handlePaymentEvent({ hello: 1 })).rejects.toThrow();
+    await expect(handlePaymentEvent({ hello: 1 }, 'payment.success')).rejects.toThrow();
   });
 
   it('flag a paid order that an administrator cancels', async () => {
     const { id } = await createOrder();
-    await handlePaymentEvent(event(id));
+    await handlePaymentEvent(event(id), 'payment.success');
     await service.updateOrderStatus(id, 'CANCELLED');
     expect((await issues(id)).map((i) => i.reason)).toEqual(['PAID_ORDER_CANCELLED']);
   });
+
+  it('close the issue when the payment is refunded, in whichever order the events arrive', async () => {
+    for (const refundFirst of [false, true]) {
+      const { id } = await createOrder();
+      await service.cancelOrder(id, 'alice');
+      const paid = () => handlePaymentEvent(event(id), 'payment.success');
+      const refunded = () => handlePaymentEvent(event(id), 'payment.refunded');
+      await (refundFirst ? refunded().then(paid) : paid().then(refunded));
+      expect(await issues(id)).toMatchObject([{ resolvedAt: expect.any(Date) }]);
+    }
+    const open = await request(app).get('/api/orders/payment-issues').set(admin).expect(200);
+    expect(open.body.data.issues.every((i: any) => i.resolvedAt === null)).toBe(true);
+  });
+});
+
+it('lists orders in pages', async () => {
+  const carol = bearer('carol');
+  for (let i = 0; i < 3; i++) {
+    await request(app)
+      .post('/api/orders')
+      .set(carol)
+      .send({ items: [{ productId: 'p1', quantity: 1 }] })
+      .expect(201);
+  }
+  const page = (n: number) => request(app).get(`/api/orders?limit=2&page=${n}`).set(carol).expect(200);
+  const [first, second] = [(await page(1)).body.data, (await page(2)).body.data];
+  expect([first.orders.length, second.orders.length]).toEqual([2, 1]);
+  expect(first.pagination).toEqual({ page: 1, limit: 2, total: 3, totalPages: 2 });
+  expect(new Set([...first.orders, ...second.orders].map((o: any) => o.id)).size).toBe(3);
 });

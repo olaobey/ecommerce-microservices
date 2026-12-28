@@ -1,7 +1,7 @@
 import { createServer } from 'http';
 import app from './app';
 import { env } from './config/env';
-import { registry } from './middleware/observability.middleware';
+import { registry } from './utils/metrics';
 import { redis } from './middleware/rate-limit';
 import { logger } from './utils/logger';
 import { registerShutdown } from './utils/shutdown';

@@ -7,8 +7,7 @@ export interface ReservationItem {
   quantity: number;
 }
 
-const invalidate = (items: ReservationItem[]) =>
-  cache.del('products:all', ...items.map((item) => `product:${item.productId}`));
+const invalidate = (items: ReservationItem[]) => cache.del(...items.map((item) => `product:${item.productId}`));
 
 // Every transaction locks products in the same order, which prevents deadlocks.
 const inLockOrder = (items: ReservationItem[]) =>

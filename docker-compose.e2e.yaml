@@ -1,0 +1,14 @@
+# Used by CI: catches outgoing mail instead of sending it.
+services:
+  mailpit:
+    image: axllent/mailpit:v1.21
+    ports:
+      - "127.0.0.1:8025:8025"
+
+  email-service:
+    environment:
+      # Mailpit has no TLS, which production mode requires
+      NODE_ENV: development
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      SMTP_USER: ""

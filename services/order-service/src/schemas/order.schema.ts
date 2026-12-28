@@ -25,3 +25,26 @@ export const paymentEventSchema = z.object({
   currency: z.string(),
 });
 export type PaymentEvent = z.infer<typeof paymentEventSchema>;
+
+/** Payload of `payment.refunded`. */
+export const refundEventSchema = z.object({
+  eventId: z.string(),
+  reference: z.string(),
+  orderId: z.string().nullable(),
+  amount: z.string(),
+  currency: z.string(),
+});
+export type RefundEvent = z.infer<typeof refundEventSchema>;
+
+export const paginationSchema = z.object({
+  query: z.object({
+    page: z.coerce.number().int().min(1).max(10_000).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+  }),
+});
+
+export const paymentIssuesSchema = z.object({
+  query: paginationSchema.shape.query.extend({
+    status: z.enum(['open', 'resolved', 'all']).default('open'),
+  }),
+});

@@ -22,8 +22,11 @@ router.post(
 router.post('/login', validate(schemas.loginSchema), asyncHandler(controller.login));
 router.post('/forgot-password', validate(schemas.forgotPasswordSchema), asyncHandler(controller.forgotPassword));
 router.post('/reset-password', validate(schemas.resetPasswordSchema), asyncHandler(controller.resetPassword));
+router.post('/refresh', validate(schemas.refreshTokenSchema), asyncHandler(controller.refresh));
+router.post('/logout', validate(schemas.refreshTokenSchema), asyncHandler(controller.logout));
 
 // Protected routes
+router.post('/logout-all', protect, asyncHandler(controller.logoutAll));
 router.get('/me', protect, asyncHandler(controller.getMe));
 
 // Admin routes

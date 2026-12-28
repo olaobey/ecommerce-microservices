@@ -48,7 +48,7 @@ enum OrderStatus {
   CANCELLED
 }
 
-/// Money that was received but could not be applied to an order. Needs a manual refund or review.
+/// Money that was received but could not be applied to an order. Resolved when it is refunded.
 model PaymentIssue {
   id        String    @id @default(uuid())
   orderId   String
@@ -57,7 +57,9 @@ model PaymentIssue {
   currency  String
   reason    String
   createdAt DateTime  @default(now())
+  resolvedAt DateTime?
 
   @@index([orderId])
+  @@index([resolvedAt, createdAt])
   @@map("payment_issues")
 }

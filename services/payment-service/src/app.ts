@@ -1,6 +1,6 @@
 import express, { Express } from 'express';
 import helmet from 'helmet';
-import { handleWebhook } from './controllers/webhook.controller';
+import { handleWebhook, interswitchReturn } from './controllers/webhook.controller';
 import { errorHandler, notFound } from './middleware/error.middleware';
 import { metricsHandler, observability } from './middleware/observability.middleware';
 import paymentRoutes from './routes/payment.routes';
@@ -19,6 +19,8 @@ app.post(
   express.raw({ type: () => true, limit: '1mb' }),
   asyncHandler(handleWebhook),
 );
+
+app.post('/api/payments/interswitch/return', express.urlencoded({ extended: false, limit: '20kb' }), interswitchReturn);
 
 app.use(express.json({ limit: '100kb' }));
 

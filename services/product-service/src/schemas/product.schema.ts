@@ -34,3 +34,18 @@ export const updateProductSchema = z.object({
       .optional(),
   }),
 });
+
+export const listProductsSchema = z.object({
+  query: z.object({
+    page: z.coerce.number().int().min(1).max(10_000).default(1),
+    limit: z.coerce.number().int().min(1).max(100).default(20),
+    categoryId: z.string().min(1).optional(),
+    search: z.string().trim().min(1).max(100).optional(),
+    /** Administrators only */
+    includeInactive: z
+      .enum(['true', 'false'])
+      .default('false')
+      .transform((value) => value === 'true'),
+  }),
+});
+export type ListProductsQuery = z.infer<typeof listProductsSchema>['query'];

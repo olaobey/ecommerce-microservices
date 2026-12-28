@@ -15,4 +15,6 @@ export const paymentEventSchema = z.object({
   amount: z.string(),
   currency: z.string(),
   email: z.string().email().nullable(),
+  /** Only on refunds */
+  destination: z.enum(['ORIGINAL', 'WALLET']).optional(),
 });

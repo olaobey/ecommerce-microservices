@@ -13,8 +13,7 @@ export const initializePaymentSchema = z.object({
   body: z
     .object({
       email: z.string().email(),
-      // INTERSWITCH is left out until a real integration exists
-      paymentMethod: z.enum(['PAYSTACK', 'FLUTTERWAVE', 'WALLET', 'BANK_TRANSFER']),
+      paymentMethod: z.enum(['PAYSTACK', 'FLUTTERWAVE', 'INTERSWITCH', 'WALLET', 'BANK_TRANSFER']),
       purpose: z.enum(['TOP_UP', 'ORDER_PAYMENT']),
       /** Required for top-ups. For orders the order total is charged; a different amount is rejected. */
       amount: amount.optional(),
@@ -58,4 +57,27 @@ export const paginationSchema = z.object({
     page: z.coerce.number().int().min(1).default(1),
     limit: z.coerce.number().int().min(1).max(100).default(20),
   }),
+});
+
+export const createRefundSchema = z.object({
+  body: z.object({
+    /** Reference of the payment to refund */
+    reference,
+    /** Defaults to the original payment method, or the wallet where that is not possible */
+    destination: z.enum(['ORIGINAL', 'WALLET']).optional(),
+    reason: z.string().max(200).optional(),
+  }),
+});
+export type CreateRefundInput = z.infer<typeof createRefundSchema>['body'];
+
+export const listRefundsSchema = z.object({
+  query: paginationSchema.shape.query.extend({
+    status: z.enum(['PROCESSING', 'COMPLETED', 'FAILED']).optional(),
+  }),
+});
+export type ListRefundsQuery = z.infer<typeof listRefundsSchema>['query'];
+
+/** For a refund whose outcome only the provider's dashboard shows. */
+export const resolveRefundSchema = z.object({
+  body: z.object({ outcome: z.enum(['COMPLETED', 'FAILED']) }),
 });

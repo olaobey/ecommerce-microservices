@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { ListProductsQuery } from '../schemas/product.schema';
 import { ImageService } from '../services/image.service';
 import { ProductService } from '../services/product.service';
 
@@ -23,8 +24,9 @@ export const createProduct = async (req: Request, res: Response) => {
   res.status(201).json({ status: 'success', data: { product } });
 };
 
-export const getProducts = async (_req: Request, res: Response) => {
-  res.status(200).json({ status: 'success', data: { products: await productService.getProducts() } });
+export const getProducts = async (req: Request, res: Response) => {
+  const query = req.query as unknown as ListProductsQuery;
+  res.status(200).json({ status: 'success', data: await productService.getProducts(query) });
 };
 
 export const getProduct = async (req: Request, res: Response) => {

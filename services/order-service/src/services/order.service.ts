@@ -1,17 +1,15 @@
 import { Order, OrderStatus, Prisma } from '@prisma/client';
 import { env } from '../config/env';
-import { PaymentEvent } from '../schemas/order.schema';
+import { PaymentEvent, RefundEvent } from '../schemas/order.schema';
 import { OrderItemInput } from '../types/order.types';
 import { AppError } from '../utils/errors';
 import { logger } from '../utils/logger';
 import prisma from '../utils/prisma';
-import { cache } from '../utils/redis';
 import { quoteProducts, releaseStock, reserveStock } from './product.client';
 
 export const ORDER_CURRENCY = 'NGN';
 
 const MAX_TOTAL = new Prisma.Decimal('99999999.99');
-const CACHE_TTL_SECONDS = 60;
 const JOB_BATCH_SIZE = 100;
 
 /** Status changes an administrator may make. */
@@ -22,8 +20,6 @@ const TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   DELIVERED: [],
   CANCELLED: [],
 };
-
-const cacheKey = (userId: string) => `orders:user:${userId}`;
 
 /** Combines repeated products, so that stock is checked against the real total. */
 const mergeItems = (items: OrderItemInput[]): OrderItemInput[] => {
@@ -68,21 +64,22 @@ export class OrderService {
       throw new AppError(503, 'Could not reserve stock, please try again');
     }
 
-    await cache.del(cacheKey(userId));
     return order;
   }
 
-  async getOrders(userId: string) {
-    const cached = await cache.get<Order[]>(cacheKey(userId));
-    if (cached) return cached;
-
-    const orders = await prisma.order.findMany({
-      where: { userId },
-      include: { items: true },
-      orderBy: { createdAt: 'desc' },
-    });
-    await cache.set(cacheKey(userId), orders, CACHE_TTL_SECONDS);
-    return orders;
+  async getOrders(userId: string, page: number, limit: number) {
+    const where = { userId };
+    const [orders, total] = await Promise.all([
+      prisma.order.findMany({
+        where,
+        include: { items: true },
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.order.count({ where }),
+    ]);
+    return { orders, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
   }
 
   async getOrderById(orderId: string, userId: string) {
@@ -99,6 +96,7 @@ export class OrderService {
       id: order.id,
       userId: order.userId,
       status: order.status,
+      paymentReference: order.paymentReference,
       totalAmount: order.totalAmount.toFixed(2),
       currency: ORDER_CURRENCY,
     };
@@ -151,7 +149,6 @@ export class OrderService {
       }
       return count === 1;
     });
-    await cache.del(cacheKey(order.userId));
     return changed;
   }
 
@@ -177,7 +174,6 @@ export class OrderService {
         data: { status: 'PAID', paymentReference: reference },
       });
       if (count === 1) {
-        await cache.del(cacheKey(order.userId));
         logger.info({ orderId, reference }, 'order paid');
         return;
       }
@@ -193,8 +189,31 @@ export class OrderService {
     logger.error({ orderId, reference, reason }, 'payment could not be applied and needs a refund');
   }
 
-  listPaymentIssues() {
-    return prisma.paymentIssue.findMany({ orderBy: { createdAt: 'desc' }, take: 200 });
+  async listPaymentIssues(status: 'open' | 'resolved' | 'all', page: number, limit: number) {
+    const where = status === 'all' ? {} : { resolvedAt: status === 'open' ? null : { not: null } };
+    const [issues, total] = await Promise.all([
+      prisma.paymentIssue.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+      prisma.paymentIssue.count({ where }),
+    ]);
+    return { issues, pagination: { page, limit, total, totalPages: Math.ceil(total / limit) } };
+  }
+
+  /**
+   * Closes the issue of a payment that was refunded. If this event overtakes the
+   * payment's own event, a closed issue is stored so that no open one appears later.
+   */
+  async resolvePaymentIssue({ reference, orderId, amount, currency }: RefundEvent) {
+    if (!orderId) return;
+    await prisma.paymentIssue.upsert({
+      where: { reference },
+      create: { reference, orderId, amount, currency, reason: 'REFUNDED', resolvedAt: new Date() },
+      update: { resolvedAt: new Date() },
+    });
   }
 
   /** Tries now; if it fails, the maintenance job tries again. */

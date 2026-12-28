@@ -11,7 +11,6 @@ import {
   VerifyEmailInput,
 } from '../types/auth.types';
 import { AppError } from '../utils/errors';
-import { generateToken } from '../utils/jwt';
 import { logger } from '../utils/logger';
 import redis, { cache } from '../utils/redis';
 import {
@@ -23,6 +22,7 @@ import {
   MAX_CODE_ATTEMPTS,
 } from '../utils/token.utils';
 import { EmailClient } from './email.client';
+import { SessionService } from './session.service';
 
 const BCRYPT_ROUNDS = 12;
 const RESEND_COOLDOWN_MS = 60 * 1000;
@@ -49,6 +49,7 @@ const issuedRecently = (expiry: Date | null) =>
 
 export class AuthService {
   private emailClient = new EmailClient();
+  private sessions = new SessionService();
   private dummyHash = bcrypt.hash(randomBytes(16).toString('hex'), BCRYPT_ROUNDS);
 
   async register(data: RegisterInput) {
@@ -118,7 +119,7 @@ export class AuthService {
 
     return {
       user: publicUser(updatedUser),
-      token: generateToken(updatedUser),
+      ...(await this.sessions.create(updatedUser)),
       message: 'Email verified successfully',
     };
   }
@@ -138,7 +139,7 @@ export class AuthService {
     await prisma.user.update({ where: { id: user.id }, data: { lastLogin: new Date() } });
     await cache.del(`user:${user.id}`);
 
-    return { user: publicUser(user), token: generateToken(user) };
+    return { user: publicUser(user), ...(await this.sessions.create(user)) };
   }
 
   async forgotPassword({ email }: ForgotPasswordInput) {
@@ -187,6 +188,8 @@ export class AuthService {
       },
     });
     await cache.del(`user:${user.id}`);
+    // Whoever knew the old password must not stay logged in
+    await this.sessions.revokeAll(user.id);
 
     return { message: 'Password reset successfully' };
   }
@@ -202,7 +205,7 @@ export class AuthService {
     const userId = await redis.getdel(oauthKey(code));
     const user = userId && (await prisma.user.findUnique({ where: { id: userId } }));
     if (!user) throw new AppError(400, 'Invalid or expired code');
-    return { user: publicUser(user), token: generateToken(user) };
+    return { user: publicUser(user), ...(await this.sessions.create(user)) };
   }
 
   async getUserById(userId: string) {

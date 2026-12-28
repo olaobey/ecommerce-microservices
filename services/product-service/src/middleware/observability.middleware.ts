@@ -3,9 +3,7 @@ import { NextFunction, Request, Response } from 'express';
 import client from 'prom-client';
 import { requestContext } from '../utils/context';
 import { logger } from '../utils/logger';
-
-export const registry = new client.Registry();
-client.collectDefaultMetrics({ register: registry });
+import { registry } from '../utils/metrics';
 
 const httpDuration = new client.Histogram({
   name: 'http_request_duration_seconds',

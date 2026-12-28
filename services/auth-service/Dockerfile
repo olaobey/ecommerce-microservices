@@ -22,4 +22,4 @@ USER node
 EXPOSE 3001
 HEALTHCHECK --interval=15s --timeout=3s --start-period=30s CMD wget -qO- http://127.0.0.1:3001/health || exit 1
 # Applies pending migrations first. Prisma takes a database lock, so several replicas can start together.
-CMD ["sh", "-c", "node_modules/.bin/prisma migrate deploy && exec node dist/server.js"]
+CMD ["sh", "-c", "node_modules/.bin/prisma migrate deploy && exec node --require ./dist/tracing.js dist/server.js"]

@@ -7,6 +7,8 @@ export interface OrderPaymentDetails {
   id: string;
   userId: string;
   status: string;
+  /** Reference of the payment that settled the order */
+  paymentReference: string | null;
   totalAmount: string;
   currency: string;
 }

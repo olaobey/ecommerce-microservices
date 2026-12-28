@@ -6,7 +6,8 @@ import { currentRequestId } from '../utils/context';
 export const recordPaymentEvent = async (
   tx: Prisma.TransactionClient,
   transaction: Transaction,
-  status: 'success' | 'failed',
+  status: 'success' | 'failed' | 'refunded',
+  overrides: Record<string, string> = {},
 ) => {
   const id = randomUUID();
   await tx.outboxEvent.create({
@@ -28,6 +29,7 @@ export const recordPaymentEvent = async (
         amount: transaction.amount.toFixed(2),
         currency: transaction.currency,
         email: transaction.email,
+        ...overrides,
       },
     },
   });

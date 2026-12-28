@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import * as payments from '../controllers/payment.controller';
+import * as refunds from '../controllers/refund.controller';
 import * as wallets from '../controllers/wallet.controller';
 import { protect, restrictTo } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate';
@@ -38,5 +39,9 @@ router.post(
   validate(schemas.rejectTransferSchema),
   asyncHandler(payments.rejectBankTransfer),
 );
+
+router.get('/refunds', admin, validate(schemas.listRefundsSchema), asyncHandler(refunds.listRefunds));
+router.post('/refunds', admin, validate(schemas.createRefundSchema), asyncHandler(refunds.createRefund));
+router.post('/refunds/:id/resolve', admin, validate(schemas.resolveRefundSchema), asyncHandler(refunds.resolveRefund));
 
 export default router;

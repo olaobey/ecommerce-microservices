@@ -1,0 +1,17 @@
+route:
+  receiver: team
+  group_by: [alertname]
+  repeat_interval: 4h
+
+receivers:
+  # Alerts are visible at http://localhost:9093 but reach nobody until you add a destination here.
+  - name: team
+    # slack_configs:
+    #   - api_url: https://hooks.slack.com/services/...
+    #     channel: "#alerts"
+    # email_configs:
+    #   - to: you@example.com
+    #     from: alerts@example.com
+    #     smarthost: smtp.example.com:587
+    #     auth_username: alerts@example.com
+    #     auth_password: ...

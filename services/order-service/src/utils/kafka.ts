@@ -1,10 +1,35 @@
 import { Consumer, Kafka, Message, Producer } from 'kafkajs';
+import client from 'prom-client';
 import { ZodError } from 'zod';
 import { env } from '../config/env';
 import { requestContext } from './context';
 import { logger } from './logger';
+import { registry } from './metrics';
 
-const kafka = new Kafka({ clientId: 'order-service', brokers: env.KAFKA_BROKERS.split(',') });
+const SERVICE = 'order-service';
+
+export const kafka = new Kafka({
+  clientId: SERVICE,
+  brokers: env.KAFKA_BROKERS.split(','),
+  ssl: env.KAFKA_SSL,
+  sasl: env.KAFKA_SASL_USERNAME
+    ? {
+        mechanism: env.KAFKA_SASL_MECHANISM as 'plain',
+        username: env.KAFKA_SASL_USERNAME,
+        password: env.KAFKA_SASL_PASSWORD ?? '',
+      }
+    : undefined,
+});
+
+const deadLetters = new client.Counter({
+  name: 'kafka_dead_letters_total',
+  help: 'Messages that could not be processed and were parked',
+  labelNames: ['topic'],
+  registers: [registry],
+});
+
+/** Each service has its own dead-letter topic, because each one fails independently. */
+export const deadLetterTopic = (topic: string) => `${topic}.${SERVICE}.dlq`;
 
 let producer: Promise<Producer> | undefined;
 
@@ -36,7 +61,7 @@ const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 15000];
 
 /**
  * Runs the handler with retries. When they are exhausted the message is parked on
- * `<topic>.dlq`. If that also fails this throws, so the offset is not committed and
+ * the dead-letter topic. If that also fails this throws, so the offset is not committed and
  * Kafka redelivers: a message is never silently lost.
  */
 export const processMessage = async (
@@ -69,9 +94,10 @@ export const processMessage = async (
     }
   }
   logger.error({ err: lastError, topic }, 'message moved to dead-letter topic');
-  await publish(`${topic}.dlq`, [
+  await publish(deadLetterTopic(topic), [
     { key: message.key, value: message.value, headers: { error: String(lastError?.message).slice(0, 500) } },
   ]);
+  deadLetters.inc({ topic });
 };
 
 /** Starts a consumer in the background and keeps retrying until Kafka is reachable. */

@@ -1,0 +1,42 @@
+# Metrics, alerts and traces:
+#   docker compose -f docker-compose.yaml -f docker-compose.monitoring.yaml up --build
+# Prometheus http://localhost:9090, Alertmanager http://localhost:9093, Jaeger http://localhost:16686
+
+x-tracing: &tracing
+  environment:
+    OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+
+services:
+  api-gateway: *tracing
+  auth-service: *tracing
+  product-service: *tracing
+  order-service: *tracing
+  payment-service: *tracing
+  email-service: *tracing
+
+  prometheus:
+    image: prom/prometheus:v3.1.0
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.0
+    volumes:
+      - ./monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    ports:
+      - "127.0.0.1:9093:9093"
+    restart: unless-stopped
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.65.0
+    ports:
+      - "127.0.0.1:16686:16686"
+    restart: unless-stopped
+
+volumes:
+  prometheus_data:

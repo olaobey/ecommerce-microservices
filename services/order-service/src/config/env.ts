@@ -10,6 +10,13 @@ const schema = z.object({
   DATABASE_URL: z.string().min(1),
   REDIS_URL: z.string().default('redis://localhost:6379'),
   KAFKA_BROKERS: z.string().default('localhost:9092'),
+  KAFKA_SSL: z
+    .string()
+    .optional()
+    .transform((value) => value === 'true'),
+  KAFKA_SASL_MECHANISM: z.enum(['plain', 'scram-sha-256', 'scram-sha-512']).default('plain'),
+  KAFKA_SASL_USERNAME: z.string().optional(),
+  KAFKA_SASL_PASSWORD: z.string().optional(),
   JWT_SECRET: z.string().min(32, 'must be at least 32 characters'),
   INTERNAL_SERVICE_TOKEN: z.string().min(32, 'must be at least 32 characters'),
   PRODUCT_SERVICE_URL: z.string().url().default('http://localhost:3002'),
