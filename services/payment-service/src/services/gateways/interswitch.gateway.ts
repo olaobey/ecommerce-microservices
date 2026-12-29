@@ -1,117 +1,79 @@
-import axios from 'axios';
-import { PaymentMethod, Transaction, TransactionStatus } from '@prisma/client';
-import { Decimal } from '@prisma/client/runtime/library';
-import prisma from '../../utils/prisma';
-import { PaymentGateway, InitializePaymentResponse, VerifyPaymentResponse } from './types';
-import crypto from 'crypto';
+import { PaymentMethod, Prisma } from '@prisma/client';
+import { IncomingHttpHeaders } from 'http';
+import { env } from '../../config/env';
+import { AppError } from '../../utils/errors';
+import { gatewayClient, gatewayError, hmacSha512, requireSecret, safeEqual } from './http';
+import { GatewayResult, InitializeInput, InitializeResult, PaymentGateway, WebhookEvent } from './types';
 
-const INTERSWITCH_CLIENT_ID = process.env.INTERSWITCH_CLIENT_ID || '';
-const INTERSWITCH_SECRET_KEY = process.env.INTERSWITCH_SECRET_KEY || '';
-const INTERSWITCH_BASE_URL = 'https://qa.interswitchng.com'; // Use production URL for live
+const URLS = {
+  test: {
+    checkout: 'https://newwebpay-sandbox.interswitchng.com/collections/w/pay',
+    api: 'https://sandbox.interswitchng.com',
+  },
+  live: {
+    checkout: 'https://newwebpay.interswitchng.com/collections/w/pay',
+    api: 'https://webpay.interswitchng.com',
+  },
+}[env.INTERSWITCH_MODE];
 
+const NGN = '566';
+const toKobo = (amount: Prisma.Decimal) => amount.mul(100).toFixed(0);
+const merchantCode = () => requireSecret('Interswitch', env.INTERSWITCH_MERCHANT_CODE);
+
+/** Interswitch Web Checkout (redirect). https://docs.interswitchgroup.com/docs/web-checkout */
 export class InterswitchGateway implements PaymentGateway {
-  name = PaymentMethod.INTERSWITCH;
+  readonly name = PaymentMethod.INTERSWITCH;
 
-  // Interswitch often requires a unique transaction reference and a checksum/hash
-  async initializePayment(userId: string, amount: number, email: string, metadata?: any): Promise<InitializePaymentResponse> {
-    try {
-      const reference = `ISW-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-      
-      // Note: This is an example implementation. 
-      // Interswitch WebPay/Quickteller usually requires redirection with specific parameters.
-      // Some implementations use an API to get a payment request code first.
-      
-      // Create pending transaction
-      await prisma.transaction.create({
-        data: {
-          userId,
-          type: 'CREDIT',
-          amount: new Decimal(amount),
-          currency: 'NGN',
-          status: 'PENDING',
-          paymentMethod: this.name,
-          reference,
-          description: metadata?.description || 'Interswitch payment',
-          metadata: metadata || {},
+  async initialize({ reference, amount, currency, email }: InitializeInput): Promise<InitializeResult> {
+    if (currency !== 'NGN') throw new AppError(400, 'Interswitch payments must be in NGN');
+    return {
+      checkoutForm: {
+        method: 'POST',
+        action: URLS.checkout,
+        // The browser could change these, so the amount is checked again in verify()
+        fields: {
+          merchant_code: merchantCode(),
+          pay_item_id: requireSecret('Interswitch', env.INTERSWITCH_PAY_ITEM_ID),
+          txn_ref: reference,
+          amount: toKobo(amount),
+          currency: NGN,
+          cust_email: email,
+          site_redirect_url: `${env.PUBLIC_API_URL}/api/payments/interswitch/return`,
         },
+      },
+    };
+  }
+
+  async verify(reference: string, amount: Prisma.Decimal): Promise<GatewayResult> {
+    const merchantcode = merchantCode();
+    try {
+      const { data } = await gatewayClient.get(`${URLS.api}/collections/api/v1/gettransaction.json`, {
+        headers: { 'Content-Type': 'application/json' },
+        params: { merchantcode, transactionreference: reference, amount: toKobo(amount) },
       });
-
-      // For Interswitch, you often return a checkout URL or parameters for a client-side library
-      // Here we assume a hypothetical endpoint that returns an authorization URL
-      
-      // In a real scenario, you might generate a hash here:
-      // const hash = crypto.createHash('sha512').update(reference + INTERSWITCH_SECRET_KEY).digest('hex');
-
+      // Codes other than 00 include "not found yet" and "in progress", so none of them is final
+      if (data?.ResponseCode !== '00') return { reference, status: 'pending' };
       return {
         reference,
-        authorizationUrl: `${INTERSWITCH_BASE_URL}/webpay/checkout?ref=${reference}`, // Hypothetical
-        data: {
-          message: 'Interswitch initialization placeholder. please configure real endpoints.'
-        }
+        status: 'success',
+        amount: new Prisma.Decimal(data.Amount).div(100),
+        // The answer has no currency. The merchant account must accept NGN only.
+        currency: 'NGN',
+        externalRef: data.PaymentReference,
       };
-    } catch (error: any) {
-      console.error('Interswitch initialization error:', error.message);
-      throw new Error('Failed to initialize Interswitch payment');
+    } catch (err) {
+      throw gatewayError('Interswitch', err);
     }
   }
 
-  async verifyPayment(reference: string): Promise<VerifyPaymentResponse> {
-    try {
-      const transaction = await prisma.transaction.findUnique({
-        where: { reference },
-      });
-
-      if (!transaction) {
-        throw new Error('Transaction record not found');
-      }
-
-      // Interswitch verification usually involves querying their transaction status API
-      // Example: GET /v2/purchases?amount=1000&terminalId=...&paymentCode=...
-      
-      // Placeholder logic:
-      const mockResult = 'success'; // Should come from API
-
-      if (mockResult === 'success') {
-        const updatedTransaction = await prisma.transaction.update({
-          where: { id: transaction.id },
-          data: {
-            status: 'COMPLETED',
-            metadata: {
-              ...(transaction.metadata as object || {}),
-              interswitchData: { status: 'success' },
-            },
-          },
-        });
-
-        return {
-          status: 'success',
-          message: 'Payment verified successfully',
-          transaction: updatedTransaction,
-        };
-      } else {
-        await prisma.transaction.update({
-          where: { id: transaction.id },
-          data: { status: 'FAILED' },
-        });
-
-        return {
-          status: 'failed',
-          message: 'Interswitch verification failed',
-        };
-      }
-    } catch (error: any) {
-      console.error('Interswitch verification error:', error.message);
-      throw new Error('Failed to verify Interswitch payment');
+  parseWebhook(rawBody: Buffer, headers: IncomingHttpHeaders): WebhookEvent | null {
+    const expected = hmacSha512(requireSecret('Interswitch', env.INTERSWITCH_WEBHOOK_SECRET), rawBody);
+    if (!safeEqual(String(headers['x-interswitch-signature'] ?? '').toLowerCase(), expected)) {
+      throw new AppError(401, 'Invalid webhook signature');
     }
-  }
-
-  async handleWebhook(payload: any, signature?: string): Promise<VerifyPaymentResponse> {
-      // Placeholder for Interswitch webhook logic
-      console.log('Interswitch webhook received:', payload);
-      return {
-          status: 'pending',
-          message: 'Interswitch webhooks not fully implemented',
-          data: payload
-      };
+    const { event, data } = JSON.parse(rawBody.toString('utf8'));
+    if (event !== 'TRANSACTION.COMPLETED' || typeof data?.merchantReference !== 'string') return null;
+    // Interswitch asks merchants to confirm the result with a server-side query
+    return { type: 'payment', reference: data.merchantReference };
   }
 }

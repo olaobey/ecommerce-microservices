@@ -1,24 +1,24 @@
 import nodemailer from 'nodemailer';
+import { logger } from '../utils/logger';
+import { env } from './env';
 
-const SMTP_USER = process.env.SMTP_USER!;
-const SMTP_PASS = process.env.SMTP_PASS!;
-
-// Create transporter (Gmail)
 export const transporter = nodemailer.createTransport({
-  service: 'gmail', // Gmail handles host + port internally
-  auth: {
-    user: SMTP_USER,       // your gmail address
-    pass: SMTP_PASS,       // Gmail App Password (NOT normal password)
-  },
+  host: env.SMTP_HOST,
+  port: env.SMTP_PORT,
+  // 465 is TLS from the start; other ports upgrade with STARTTLS
+  secure: env.SMTP_PORT === 465,
+  requireTLS: env.NODE_ENV === 'production' && env.SMTP_PORT !== 465,
+  auth: env.SMTP_USER ? { user: env.SMTP_USER, pass: env.SMTP_PASS } : undefined,
+  connectionTimeout: 10_000,
+  socketTimeout: 20_000,
 });
 
-// Verify connection on startup (VERY helpful)
+/** Reports wrong SMTP settings at startup, without stopping the service. */
 export const verifyMailer = async () => {
   try {
     await transporter.verify();
-    console.log('✅ Gmail SMTP connected successfully');
-  } catch (error) {
-    console.error('❌ Gmail SMTP connection failed:', error);
-    throw error;
+    logger.info('SMTP connected');
+  } catch (err) {
+    logger.error({ err }, 'SMTP connection failed');
   }
 };

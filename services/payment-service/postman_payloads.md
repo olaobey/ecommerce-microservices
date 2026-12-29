@@ -1,5 +1,7 @@
 # Postman Test Payloads
 
+Every request except the webhooks needs `Authorization: Bearer <token>`. Requests 4 to 6 need an administrator's token.
+
 ## 1. Initialize Payment
 
 **POST** `{{PAYMENT_SERVICE_URL}}/api/payments/initialize`
@@ -7,16 +9,13 @@
 ```json
 {
   "email": "customer@example.com",
-  "amount": 5000,
   "paymentMethod": "PAYSTACK",
   "purpose": "ORDER_PAYMENT",
-  "orderId": "order_123",
-  "metadata": {
-    "email": "customer@example.com",
-    "customerName": "John Doe"
-  }
+  "orderId": "ORDER_UUID"
 }
 ```
+
+The order total is charged. For a wallet top-up, send `"purpose": "TOP_UP"` with an `amount` and no `orderId`.
 
 ## 2. Paystack Webhook (Success)
 
@@ -58,6 +57,8 @@
 
 **Header**: `verif-hash: {{FLUTTERWAVE_WEBHOOK_HASH}}`
 
+The payment is then confirmed with Flutterwave's API, so an invented reference is not completed.
+
 ```json
 {
   "event": "charge.completed",
@@ -94,31 +95,30 @@
 
 ```json
 {
-  "reference": "YOUR_BANK_REFERENCE",
-  "adminId": "admin_1"
+  "reference": "YOUR_BANK_REFERENCE"
 }
 ```
 
-## 5. Wallet Credit (Top-up)
+## 5. Wallet Credit (Admin)
 
 **POST** `{{PAYMENT_SERVICE_URL}}/api/payments/wallet/credit`
 
 ```json
 {
-  "userId": "user_123",
+  "userId": "USER_UUID",
   "amount": 10000,
   "reference": "TOPUP-123456",
   "description": "Wallet Top-up"
 }
 ```
 
-## 6. Wallet Debit (Order Payment)
+## 6. Wallet Debit (Admin)
 
 **POST** `{{PAYMENT_SERVICE_URL}}/api/payments/wallet/debit`
 
 ```json
 {
-  "userId": "user_123",
+  "userId": "USER_UUID",
   "amount": 5000,
   "reference": "ORDER-123456",
   "description": "Payment for Order #123"

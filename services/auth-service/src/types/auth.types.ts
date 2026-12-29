@@ -1,33 +1,16 @@
-export interface RegisterInput {
-  email: string;
-  password: string;
-  name?: string;
-  role?: 'USER' | 'ADMIN';
-}
+import { z } from 'zod';
+import {
+  forgotPasswordSchema,
+  listUsersSchema,
+  loginSchema,
+  registerSchema,
+  resetPasswordSchema,
+  verifyEmailSchema,
+} from '../schemas/auth.schema';
 
-export interface LoginInput {
-  email: string;
-  password: string;
-}
-
-export interface VerifyEmailInput {
-  email: string;
-  code: string;
-}
-
-export interface ForgotPasswordInput {
-  email: string;
-}
-
-export interface ResetPasswordInput {
-  email: string;
-  code: string;
-  newPassword: string;
-}
-
-export interface UserQueryParams {
-  page?: number;
-  limit?: number;
-  role?: 'USER' | 'ADMIN';
-  isVerified?: boolean;
-}
+export type RegisterInput = z.infer<typeof registerSchema>['body'];
+export type LoginInput = z.infer<typeof loginSchema>['body'];
+export type VerifyEmailInput = z.infer<typeof verifyEmailSchema>['body'];
+export type ForgotPasswordInput = z.infer<typeof forgotPasswordSchema>['body'];
+export type ResetPasswordInput = z.infer<typeof resetPasswordSchema>['body'];
+export type UserQueryParams = z.infer<typeof listUsersSchema>['query'];

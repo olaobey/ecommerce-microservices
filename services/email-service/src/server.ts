@@ -1,26 +1,14 @@
-import dotenv from 'dotenv';
-dotenv.config();
-
 import app from './app';
-import { initializePaymentConsumer } from './consumers/payment.consumer';
+import { verifyMailer } from './config/email';
+import { env } from './config/env';
+import { startPaymentConsumer } from './consumers/payment.consumer';
+import { disconnectProducer } from './utils/kafka';
+import { logger } from './utils/logger';
+import redis from './utils/redis';
+import { registerShutdown } from './utils/shutdown';
 
-const PORT = process.env.PORT || 3005;
+const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'email-service started'));
+void verifyMailer();
+const consumer = startPaymentConsumer();
 
-const server = app.listen(PORT, async () => {
-  console.log(`Email Service running on port ${PORT}`);
-  
-  // Initialize Kafka Consumers
-  try {
-    await initializePaymentConsumer();
-    console.log('Kafka Consumers initialized');
-  } catch (error) {
-    console.error('Failed to initialize Kafka Consumers:', error);
-  }
-});
-
-process.on('SIGTERM', () => {
-  console.log('SIGTERM signal received: closing HTTP server');
-  server.close(() => {
-    console.log('HTTP server closed');
-  });
-});
+registerShutdown(server, [() => consumer.stop(), () => disconnectProducer(), () => redis.disconnect()]);

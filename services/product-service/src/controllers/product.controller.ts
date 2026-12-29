@@ -1,91 +1,47 @@
 import { Request, Response } from 'express';
-import { ProductService } from '../services/product.service';
-import { createProductSchema, updateProductSchema } from '../schemas/product.schema';
-
+import { ListProductsQuery } from '../schemas/product.schema';
 import { ImageService } from '../services/image.service';
+import { ProductService } from '../services/product.service';
 
 const productService = new ProductService();
 const imageService = new ImageService();
 
-export { createProductSchema, updateProductSchema };
+const uploadedFiles = (req: Request) => (req.files as Express.Multer.File[] | undefined) ?? [];
 
-export const createProduct = async (req: Request, res: Response) => {
+/** Saves with the uploaded images, and removes them again if saving fails. */
+const withImages = async <T>(req: Request, save: (images: string[]) => Promise<T>): Promise<T> => {
+  const images = await imageService.uploadImages(uploadedFiles(req));
   try {
-    const files = req.files as Express.Multer.File[];
-    let imageUrls: string[] = [];
-
-    if (files && files.length > 0) {
-      imageUrls = await imageService.uploadImages(files);
-    }
-
-    const productData = {
-      ...req.body,
-      images: imageUrls,
-    };
-
-    const product = await productService.createProduct(productData);
-    res.status(201).json({ status: 'success', data: { product } });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: 'Server error' });
+    return await save(images);
+  } catch (err) {
+    await imageService.deleteImages(images);
+    throw err;
   }
 };
 
-export const getProducts = async (_req: Request, res: Response) => {
-  try {
-    const products = await productService.getProducts();
-    res.status(200).json({ status: 'success', data: { products } });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
-  }
+export const createProduct = async (req: Request, res: Response) => {
+  const product = await withImages(req, (images) => productService.createProduct({ ...req.body, images }));
+  res.status(201).json({ status: 'success', data: { product } });
+};
+
+export const getProducts = async (req: Request, res: Response) => {
+  const query = req.query as unknown as ListProductsQuery;
+  res.status(200).json({ status: 'success', data: await productService.getProducts(query) });
 };
 
 export const getProduct = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const product = await productService.getProductById(id);
-
-    if (!product) {
-      res.status(404).json({ message: 'Product not found' });
-      return;
-    }
-
-    res.status(200).json({ status: 'success', data: { product } });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
-  }
+  res.status(200).json({ status: 'success', data: { product: await productService.getProductById(req.params.id) } });
 };
 
 export const updateProduct = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const files = req.files as Express.Multer.File[];
-    let imageUrls: string[] | undefined;
-
-    // If new files are uploaded, use them to replace the images
-    if (files && files.length > 0) {
-      imageUrls = await imageService.uploadImages(files);
-    }
-
-    const updateData = {
-      ...req.body,
-      ...(imageUrls && { images: imageUrls }),
-    };
-
-    const product = await productService.updateProduct(id, updateData);
-    res.status(200).json({ status: 'success', data: { product } });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: 'Server error' });
-  }
+  // New files replace the existing images
+  const product = await withImages(req, (images) =>
+    productService.updateProduct(req.params.id, { ...req.body, ...(images.length > 0 && { images }) }),
+  );
+  res.status(200).json({ status: 'success', data: { product } });
 };
 
 export const deleteProduct = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    await productService.deleteProduct(id);
-    res.status(204).send();
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
-  }
+  await productService.deleteProduct(req.params.id);
+  res.status(204).send();
 };

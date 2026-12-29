@@ -1,154 +1,56 @@
 import { Request, Response } from 'express';
 import { AuthService } from '../services/auth.service';
+import { SessionService } from '../services/session.service';
+import { UserQueryParams } from '../types/auth.types';
+import { AppError } from '../utils/errors';
 
 const authService = new AuthService();
+const sessions = new SessionService();
 
-export const register = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const result = await authService.register(req.body);
+const ok = (res: Response, data: unknown, status = 200) => res.status(status).json({ status: 'success', data });
 
-    res.status(201).json({
-      status: 'success',
-      data: result,
-    });
-  } catch (error: any) {
-    console.error('Register error:', error);
-    if (error.message === 'User already exists') {
-      res.status(400).json({ message: error.message });
-      return;
-    }
-    res.status(500).json({ message: 'Server error' });
-  }
+export const register = async (req: Request, res: Response) => ok(res, await authService.register(req.body), 201);
+
+export const verifyEmail = async (req: Request, res: Response) => ok(res, await authService.verifyEmail(req.body));
+
+export const resendVerification = async (req: Request, res: Response) =>
+  ok(res, await authService.resendVerification(req.body.email));
+
+export const login = async (req: Request, res: Response) => ok(res, await authService.login(req.body));
+
+export const forgotPassword = async (req: Request, res: Response) =>
+  ok(res, await authService.forgotPassword(req.body));
+
+export const resetPassword = async (req: Request, res: Response) => ok(res, await authService.resetPassword(req.body));
+
+export const createOAuthCode = (userId: string) => authService.createOAuthCode(userId);
+
+export const exchangeOAuthCode = async (req: Request, res: Response) =>
+  ok(res, await authService.exchangeOAuthCode(req.body.code));
+
+export const refresh = async (req: Request, res: Response) => ok(res, await sessions.refresh(req.body.refreshToken));
+
+export const logout = async (req: Request, res: Response) => {
+  await sessions.revoke(req.body.refreshToken);
+  res.status(204).send();
 };
 
-export const verifyEmail = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const result = await authService.verifyEmail(req.body);
-
-    res.status(200).json({
-      status: 'success',
-      data: result,
-    });
-  } catch (error: any) {
-    console.error('Verify email error:', error);
-    const statusCode = error.message.includes('expired') ? 400 : 
-                       error.message.includes('Invalid') ? 400 : 500;
-    res.status(statusCode).json({ message: error.message });
-  }
+export const logoutAll = async (req: Request, res: Response) => {
+  await sessions.revokeAll(req.user!.id);
+  res.status(204).send();
 };
 
-export const login = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const result = await authService.login(req.body);
-
-    res.status(200).json({
-      status: 'success',
-      data: result,
-    });
-  } catch (error: any) {
-    console.error('Login error:', error);
-    if (error.message.includes('verify your email')) {
-      res.status(403).json({ message: error.message });
-      return;
-    }
-    if (error.message === 'Invalid credentials') {
-      res.status(400).json({ message: error.message });
-      return;
-    }
-    res.status(500).json({ message: 'Server error' });
-  }
+const sendUser = async (id: string, res: Response) => {
+  const user = await authService.getUserById(id);
+  if (!user) throw new AppError(404, 'User not found');
+  ok(res, { user });
 };
 
-export const forgotPassword = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const result = await authService.forgotPassword(req.body);
+export const getMe = (req: Request, res: Response) => sendUser(req.user!.id, res);
 
-    res.status(200).json({
-      status: 'success',
-      data: result,
-    });
-  } catch (error: any) {
-    console.error('Forgot password error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-};
+export const getUserById = (req: Request, res: Response) => sendUser(req.params.id, res);
 
-export const resetPassword = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const result = await authService.resetPassword(req.body);
+export const getAllUsers = async (req: Request, res: Response) =>
+  ok(res, await authService.getAllUsers(req.query as unknown as UserQueryParams));
 
-    res.status(200).json({
-      status: 'success',
-      data: result,
-    });
-  } catch (error: any) {
-    console.error('Reset password error:', error);
-    const statusCode = error.message.includes('expired') || error.message.includes('Invalid') ? 400 : 500;
-    res.status(statusCode).json({ message: error.message });
-  }
-};
-
-export const getMe = async (req: Request, res: Response): Promise<void> => {
-  try {
-    // @ts-ignore - set by auth middleware
-    const userId = req.user.id;
-    const user = await authService.getUserById(userId);
-
-    if (!user) {
-      res.status(404).json({ message: 'User not found' });
-      return;
-    }
-
-    res.status(200).json({ status: 'success', data: { user } });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
-  }
-};
-
-export const getAllUsers = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { page, limit, role, isVerified } = req.query;
-    
-    const params = {
-      page: page ? parseInt(page as string) : undefined,
-      limit: limit ? parseInt(limit as string) : undefined,
-      role: role as 'USER' | 'ADMIN' | undefined,
-      isVerified: isVerified === 'true' ? true : isVerified === 'false' ? false : undefined,
-    };
-
-    const result = await authService.getAllUsers(params);
-
-    res.status(200).json({ status: 'success', data: result });
-  } catch (error) {
-    console.error('Get all users error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-};
-
-export const getUserById = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const { id } = req.params;
-    const user = await authService.getUserById(id);
-
-    if (!user) {
-      res.status(404).json({ message: 'User not found' });
-      return;
-    }
-
-    res.status(200).json({ status: 'success', data: { user } });
-  } catch (error) {
-    console.error('Get user by ID error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-};
-
-export const getMetrics = async (req: Request, res: Response): Promise<void> => {
-  try {
-    const metrics = await authService.getMetrics();
-
-    res.status(200).json({ status: 'success', data: metrics });
-  } catch (error) {
-    console.error('Get metrics error:', error);
-    res.status(500).json({ message: 'Server error' });
-  }
-};
+export const getMetrics = async (_req: Request, res: Response) => ok(res, await authService.getMetrics());

@@ -4,7 +4,8 @@ datasource db {
 }
 
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  engineType = "client"
 }
 
 model Wallet {
@@ -32,6 +33,11 @@ model Transaction {
   reference       String            @unique
   description     String?
   metadata        Json?
+
+  purpose         PaymentPurpose?
+  orderId         String?
+  /// Where receipts are sent
+  email           String?
   
   // For external payment tracking
   externalRef     String?
@@ -39,12 +45,14 @@ model Transaction {
   createdAt       DateTime          @default(now())
   updatedAt       DateTime          @updatedAt
 
+  refund          Refund?
   wallet          Wallet?           @relation(fields: [walletId], references: [id])
 
   @@map("transactions")
   @@index([userId])
   @@index([reference])
   @@index([status])
+  @@index([orderId])
 }
 
 enum TransactionType {
@@ -67,4 +75,56 @@ enum PaymentMethod {
   FLUTTERWAVE
   INTERSWITCH
   BANK_TRANSFER
+}
+
+enum PaymentPurpose {
+  TOP_UP
+  ORDER_PAYMENT
+}
+
+/// Events saved in the same database transaction as the change they describe, then sent to Kafka.
+model OutboxEvent {
+  id          String    @id @default(uuid())
+  topic       String
+  key         String
+  payload     Json
+  createdAt   DateTime  @default(now())
+  publishedAt DateTime?
+
+  @@index([publishedAt, createdAt])
+  @@map("outbox_events")
+}
+
+/// Full refund of one transaction. The unique transactionId prevents refunding twice.
+model Refund {
+  id            String            @id @default(uuid())
+  transactionId String            @unique
+  transaction   Transaction       @relation(fields: [transactionId], references: [id])
+  amount        Decimal           @db.Decimal(10, 2)
+  currency      String
+  destination   RefundDestination
+  status        RefundStatus      @default(PROCESSING)
+  /// Counts requests to the provider. A new one is made only after a definite failure.
+  attempt       Int               @default(1)
+  externalRef   String?
+  /// Whether a top-up was taken back out of the wallet first
+  walletDebited Boolean           @default(false)
+  reason        String?
+  requestedBy   String
+  createdAt     DateTime          @default(now())
+  updatedAt     DateTime          @updatedAt
+
+  @@index([status, createdAt])
+  @@map("refunds")
+}
+
+enum RefundDestination {
+  ORIGINAL
+  WALLET
+}
+
+enum RefundStatus {
+  PROCESSING
+  COMPLETED
+  FAILED
 }

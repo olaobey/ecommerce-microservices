@@ -1,73 +1,37 @@
 import { Request, Response } from 'express';
 import { OrderService } from '../services/order.service';
-import { createOrderSchema, updateOrderStatusSchema } from '../schemas/order.schema';
 
 const orderService = new OrderService();
 
-// Schemas - Moved to ../schemas/order.schema.ts
-export { createOrderSchema, updateOrderStatusSchema };
-
 export const createOrder = async (req: Request, res: Response) => {
-  try {
-    const { items } = req.body;
-    const userId = req.user.id;
-
-    const order = await orderService.createOrder(userId, items);
-
-    res.status(201).json({ status: 'success', data: { order } });
-
-  } catch (error: any) {
-    console.error('Create Order Error:', error);
-    if (error.message && (error.message.startsWith('Invalid product') || error.message.startsWith('Insufficient stock'))) {
-      return res.status(400).json({ message: error.message });
-    }
-    res.status(500).json({ message: 'Server error' });
-  }
+  const order = await orderService.createOrder(req.user!.id, req.body.items);
+  res.status(201).json({ status: 'success', data: { order } });
 };
 
 export const getOrders = async (req: Request, res: Response) => {
-  try {
-    const userId = req.user.id;
-    const orders = await orderService.getOrders(userId);
-    res.status(200).json({ status: 'success', data: { orders } });
-  } catch (error) {
-    res.status(500).json({ message: 'Server error' });
-  }
+  const { page, limit } = req.query as unknown as { page: number; limit: number };
+  res.status(200).json({ status: 'success', data: await orderService.getOrders(req.user!.id, page, limit) });
 };
 
 export const getOrderById = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const userId = req.user.id;
-
-    const order = await orderService.getOrderById(id, userId);
-    res.json({ status: 'success', data: order });
-  } catch (err: any) {
-    res.status(404).json({ message: err.message });
-  }
+  res.json({ status: 'success', data: await orderService.getOrderById(req.params.id, req.user!.id) });
 };
 
-/* DELETE ORDER */
-export const deleteOrder = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const userId = req.user.id;
-
-    await orderService.deleteOrder(id, userId);
-    res.json({ status: 'success', message: 'Order cancelled successfully' });
-  } catch (err: any) {
-    res.status(400).json({ message: err.message });
-  }
+export const cancelOrder = async (req: Request, res: Response) => {
+  await orderService.cancelOrder(req.params.id, req.user!.id);
+  res.json({ status: 'success', message: 'Order cancelled successfully' });
 };
 
 export const updateOrder = async (req: Request, res: Response) => {
-  try {
-    const { id } = req.params;
-    const { status } = req.body;
+  const order = await orderService.updateOrderStatus(req.params.id, req.body.status);
+  res.json({ status: 'success', data: { order } });
+};
 
-    const order = await orderService.updateOrderStatus(id, status);
-    res.json({ status: 'success', data: { order } });
-  } catch (err: any) {
-    res.status(400).json({ message: err.message });
-  }
+export const getPaymentIssues = async (req: Request, res: Response) => {
+  const query = req.query as unknown as { status: 'open' | 'resolved' | 'all'; page: number; limit: number };
+  res.json({ status: 'success', data: await orderService.listPaymentIssues(query.status, query.page, query.limit) });
+};
+
+export const getPaymentDetails = async (req: Request, res: Response) => {
+  res.json({ status: 'success', data: await orderService.getPaymentDetails(req.params.id) });
 };

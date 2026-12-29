@@ -1,14 +1,16 @@
 import { transporter } from '../config/email';
+import { env } from '../config/env';
+import { logger } from '../utils/logger';
 
 export class EmailService {
   async sendEmail(to: string, subject: string, text: string) {
     const info = await transporter.sendMail({
-      from: `"E-commerce App" <${process.env.SMTP_USER}>`,
+      from: { name: 'E-commerce App', address: env.MAIL_FROM || env.SMTP_USER || 'no-reply@localhost' },
       to,
       subject,
       text,
     });
-    console.log('Message sent: %s', info.messageId);
+    logger.info({ messageId: info.messageId }, 'email sent');
     return info;
   }
 }

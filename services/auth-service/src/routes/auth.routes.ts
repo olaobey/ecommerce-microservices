@@ -1,77 +1,67 @@
-import passport from 'passport';
-import '../config/passport'; // ensure passport config is loaded
-import * as jwt from 'jsonwebtoken';
-import { Router, Request, Response } from 'express';
+import { NextFunction, Request, Response, Router } from 'express';
+import { env } from '../config/env';
+import passport, { oauthProviders } from '../config/passport';
+import * as controller from '../controllers/auth.controller';
+import { protect, restrictTo } from '../middleware/auth.middleware';
 import { validate } from '../middleware/validate';
-import { protect } from '../middleware/auth';
-import { requireAdmin } from '../middleware/admin.middleware';
-import { 
-  register, 
-  login, 
-  getMe, 
-  verifyEmail, 
-  forgotPassword, 
-  resetPassword,
-  getAllUsers,
-  getUserById,
-  getMetrics
-} from '../controllers/auth.controller';
-import { 
-  registerSchema, 
-  loginSchema, 
-  verifyEmailSchema, 
-  forgotPasswordSchema, 
-  resetPasswordSchema 
-} from '../schemas/auth.schema';
-
+import * as schemas from '../schemas/auth.schema';
+import { asyncHandler } from '../utils/async-handler';
+import { AppError } from '../utils/errors';
+import { logger } from '../utils/logger';
 
 const router = Router();
-const JWT_SECRET = process.env.JWT_SECRET as string;
-const JWT_EXPIRE = process.env.JWT_EXPIRE || '1d';
-
-export const generateToken = (user: { id: string; role: string }) => {
-  return jwt.sign({ id: user.id, role: user.role }, JWT_SECRET, {
-    expiresIn: JWT_EXPIRE as any,
-  });
-};
 
 // Public routes
-router.post('/register', validate(registerSchema), register);
-router.post('/verify-email', validate(verifyEmailSchema), verifyEmail);
-router.post('/login', validate(loginSchema), login);
-router.post('/forgot-password', validate(forgotPasswordSchema), forgotPassword);
-router.post('/reset-password', validate(resetPasswordSchema), resetPassword);
+router.post('/register', validate(schemas.registerSchema), asyncHandler(controller.register));
+router.post('/verify-email', validate(schemas.verifyEmailSchema), asyncHandler(controller.verifyEmail));
+router.post(
+  '/resend-verification',
+  validate(schemas.resendVerificationSchema),
+  asyncHandler(controller.resendVerification),
+);
+router.post('/login', validate(schemas.loginSchema), asyncHandler(controller.login));
+router.post('/forgot-password', validate(schemas.forgotPasswordSchema), asyncHandler(controller.forgotPassword));
+router.post('/reset-password', validate(schemas.resetPasswordSchema), asyncHandler(controller.resetPassword));
+router.post('/refresh', validate(schemas.refreshTokenSchema), asyncHandler(controller.refresh));
+router.post('/logout', validate(schemas.refreshTokenSchema), asyncHandler(controller.logout));
 
 // Protected routes
-router.get('/me', protect, getMe);
+router.post('/logout-all', protect, asyncHandler(controller.logoutAll));
+router.get('/me', protect, asyncHandler(controller.getMe));
 
 // Admin routes
-router.get('/users', protect, requireAdmin, getAllUsers);
-router.get('/users/:id', protect, requireAdmin, getUserById);
-router.get('/metrics', protect, requireAdmin, getMetrics);
-
-// Google OAuth
-router.get('/google', passport.authenticate('google', { scope: ['profile', 'email'] }));
 router.get(
-  '/google/callback',
-  passport.authenticate('google', { session: false, failureRedirect: '/login' }),
-  (req: Request, res: Response) => {
-    // @ts-ignore
-    const token = generateToken(req.user);
-    res.redirect(`http://localhost:3000?token=${token}`); // Redirect to frontend with token
-  }
+  '/users',
+  protect,
+  restrictTo('ADMIN'),
+  validate(schemas.listUsersSchema),
+  asyncHandler(controller.getAllUsers),
 );
+router.get('/users/:id', protect, restrictTo('ADMIN'), asyncHandler(controller.getUserById));
+router.get('/metrics', protect, restrictTo('ADMIN'), asyncHandler(controller.getMetrics));
 
-// Facebook OAuth
-router.get('/facebook', passport.authenticate('facebook', { scope: ['email'] }));
-router.get(
-  '/facebook/callback',
-  passport.authenticate('facebook', { session: false, failureRedirect: '/login' }),
-  (req: Request, res: Response) => {
-    // @ts-ignore
-    const token = generateToken(req.user);
-    res.redirect(`http://localhost:3000?token=${token}`);
-  }
-);
+// OAuth: the frontend receives a one-time code and exchanges it for the access token
+router.post('/oauth/exchange', validate(schemas.oauthExchangeSchema), asyncHandler(controller.exchangeOAuthCode));
+
+const frontendCallback = (params: Record<string, string>) =>
+  `${env.FRONTEND_URL}/auth/callback?${new URLSearchParams(params)}`;
+
+for (const { name, scope } of oauthProviders) {
+  router.get(`/${name}`, passport.authenticate(name, { session: false, scope }));
+  router.get(`/${name}/callback`, (req: Request, res: Response, next: NextFunction) => {
+    passport.authenticate(name, { session: false }, async (err: any, user?: Express.User | false) => {
+      try {
+        if (err || !user) {
+          if (err && !(err instanceof AppError)) logger.error({ err, provider: name }, 'OAuth sign-in failed');
+          const error = err instanceof AppError && err.code ? err.code : 'OAUTH_FAILED';
+          return res.redirect(frontendCallback({ error }));
+        }
+        return res.redirect(frontendCallback({ code: await controller.createOAuthCode(user.id) }));
+      } catch (error) {
+        return next(error);
+      }
+    })(req, res, next);
+  });
+}
 
 export default router;

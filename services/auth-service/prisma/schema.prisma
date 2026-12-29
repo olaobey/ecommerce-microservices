@@ -1,5 +1,6 @@
 generator client {
-  provider = "prisma-client-js"
+  provider   = "prisma-client-js"
+  engineType = "client"
 }
 
 datasource db {
@@ -18,11 +19,15 @@ model User {
   isVerified              Boolean   @default(false)
   verificationToken       String?
   verificationTokenExpiry DateTime?
+  verificationAttempts    Int       @default(0)
   resetPasswordCode       String?
   resetPasswordExpiry     DateTime?
+  resetPasswordAttempts   Int       @default(0)
   lastLogin               DateTime?
   createdAt               DateTime  @default(now())
   updatedAt               DateTime  @updatedAt
+
+  refreshTokens RefreshToken[]
 
   @@map("users")
 }
@@ -32,3 +37,18 @@ enum Role {
   ADMIN
 }
 
+/// One row per issued refresh token. Tokens of one login share a family.
+model RefreshToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  familyId  String
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  @@index([userId])
+  @@index([familyId])
+  @@map("refresh_tokens")
+}

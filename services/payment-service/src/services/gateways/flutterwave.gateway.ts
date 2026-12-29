@@ -1,210 +1,114 @@
-import axios from 'axios';
-import { PaymentMethod, Transaction, TransactionStatus } from '@prisma/client';
-import { Decimal } from '@prisma/client/runtime/library';
-import prisma from '../../utils/prisma';
-import { PaymentGateway, InitializePaymentResponse, VerifyPaymentResponse } from './types';
+import { PaymentMethod, Prisma } from '@prisma/client';
+import { IncomingHttpHeaders } from 'http';
+import { env } from '../../config/env';
+import { AppError } from '../../utils/errors';
+import { gatewayClient, gatewayError, refundError, requireSecret, safeEqual } from './http';
+import {
+  GatewayResult,
+  InitializeInput,
+  PaymentGateway,
+  RefundInput,
+  RefundRejected,
+  RefundResult,
+  WebhookEvent,
+} from './types';
 
-const FLUTTERWAVE_SECRET_KEY = process.env.FLUTTERWAVE_SECRET_KEY || '';
-const FLUTTERWAVE_BASE_URL = 'https://api.flutterwave.com/v3';
+const BASE_URL = 'https://api.flutterwave.com/v3';
+const authorization = () => ({
+  Authorization: `Bearer ${requireSecret('Flutterwave', env.FLUTTERWAVE_SECRET_KEY)}`,
+});
+
+const toRefundResult = (data: any): RefundResult => {
+  const status = String(data?.status ?? '');
+  return {
+    status: status.startsWith('completed') ? 'success' : status.startsWith('failed') ? 'failed' : 'pending',
+    externalRef: data?.id?.toString(),
+  };
+};
 
 export class FlutterwaveGateway implements PaymentGateway {
-  name = PaymentMethod.FLUTTERWAVE;
+  readonly name = PaymentMethod.FLUTTERWAVE;
 
-  async initializePayment(userId: string, amount: number, email: string, metadata?: any): Promise<InitializePaymentResponse> {
+  async initialize({ reference, amount, currency, email, description }: InitializeInput) {
+    const headers = authorization();
     try {
-      const reference = `FLW-${Date.now()}-${Math.random().toString(36).substring(7)}`;
-
-      const payload = {
-        tx_ref: reference,
-        amount,
-        currency: metadata?.currency || 'NGN',
-        redirect_url: metadata?.redirect_url || `${process.env.FRONTEND_URL || 'http://localhost:3000'}/payment/verify`,
-        customer: {
-          email,
-          name: metadata?.name || email,
-        },
-        customizations: {
-          title: metadata?.title || 'E-commerce Payment',
-          description: metadata?.description || 'Payment for order',
-          logo: process.env.LOGO_URL || '',
-        },
-        meta: {
-          ...metadata,
-          userId,
-        },
-      };
-
-      const response = await axios.post(
-        `${FLUTTERWAVE_BASE_URL}/payments`,
-        payload,
+      const { data } = await gatewayClient.post(
+        `${BASE_URL}/payments`,
         {
-          headers: {
-            Authorization: `Bearer ${FLUTTERWAVE_SECRET_KEY}`,
-            'Content-Type': 'application/json',
-          },
-        }
-      );
-
-      // Create pending transaction
-      await prisma.transaction.create({
-        data: {
-          userId,
-          type: 'CREDIT',
-          amount: new Decimal(amount),
-          currency: payload.currency,
-          status: 'PENDING',
-          paymentMethod: this.name,
-          reference,
-          externalRef: response.data.data.id?.toString(),
-          description: metadata?.description || 'Flutterwave payment',
-          metadata: metadata || {},
+          tx_ref: reference,
+          amount: amount.toFixed(2),
+          currency,
+          redirect_url: `${env.FRONTEND_URL}/payment/verify`,
+          customer: { email },
+          customizations: { title: 'E-commerce Payment', description, logo: env.LOGO_URL },
         },
-      });
+        { headers },
+      );
+      return { authorizationUrl: data.data.link as string };
+    } catch (err) {
+      throw gatewayError('Flutterwave', err);
+    }
+  }
 
+  async verify(reference: string): Promise<GatewayResult> {
+    const headers = authorization();
+    try {
+      const { data } = await gatewayClient.get(`${BASE_URL}/transactions/verify_by_reference`, {
+        headers,
+        params: { tx_ref: reference },
+      });
+      const payment = data.data;
       return {
-        reference,
-        authorizationUrl: response.data.data.link,
-        externalRef: response.data.data.id?.toString(),
-        data: response.data.data,
+        reference: payment.tx_ref,
+        status: payment.status === 'successful' ? 'success' : payment.status === 'failed' ? 'failed' : 'pending',
+        amount: new Prisma.Decimal(payment.amount),
+        currency: payment.currency,
+        externalRef: payment.id?.toString(),
       };
-    } catch (error: any) {
-      console.error('Flutterwave initialization error:', error.response?.data || error.message);
-      throw new Error('Failed to initialize Flutterwave payment');
+    } catch (err: any) {
+      // Flutterwave does not know the reference until the customer attempts to pay
+      if ([400, 404].includes(err?.response?.status)) return { reference, status: 'pending' };
+      throw gatewayError('Flutterwave', err);
     }
   }
 
-  async verifyPayment(reference: string): Promise<VerifyPaymentResponse> {
+  parseWebhook(rawBody: Buffer, headers: IncomingHttpHeaders): WebhookEvent | null {
+    const expected = requireSecret('Flutterwave', env.FLUTTERWAVE_WEBHOOK_HASH);
+    if (!safeEqual(String(headers['verif-hash'] ?? ''), expected)) {
+      throw new AppError(401, 'Invalid webhook signature');
+    }
+    // The hash is a fixed password and does not cover the body, so only the reference is
+    // used and the caller asks the API what really happened. Refunds are polled instead.
+    const reference = JSON.parse(rawBody.toString('utf8')).data?.tx_ref;
+    return typeof reference === 'string' ? { type: 'payment', reference } : null;
+  }
+
+  async refund({ paymentExternalRef, amount, refundReference }: RefundInput): Promise<RefundResult> {
+    const headers = authorization();
+    if (!paymentExternalRef) throw new RefundRejected('The Flutterwave transaction ID is unknown');
     try {
-      const transaction = await prisma.transaction.findUnique({
-        where: { reference },
-      });
-
-      if (!transaction) {
-        throw new Error('Transaction record not found');
-      }
-
-      if (transaction.status === 'COMPLETED') {
-        return {
-          status: 'success',
-          message: 'Payment already verified',
-          transaction,
-        };
-      }
-
-      // Verify with Flutterwave
-      // Note: Flutterwave verification usually uses transaction ID or reference
-      // If we have externalRef (ID), we use that, otherwise we search by tx_ref
-      const verifyUrl = transaction.externalRef 
-        ? `${FLUTTERWAVE_BASE_URL}/transactions/${transaction.externalRef}/verify`
-        : `${FLUTTERWAVE_BASE_URL}/transactions/verify_by_reference?tx_ref=${reference}`;
-
-      const response = await axios.get(
-        verifyUrl,
-        {
-          headers: {
-            Authorization: `Bearer ${FLUTTERWAVE_SECRET_KEY}`,
-          },
-        }
+      const { data } = await gatewayClient.post(
+        `${BASE_URL}/transactions/${encodeURIComponent(paymentExternalRef)}/refund`,
+        { amount: amount.toNumber(), comments: refundReference },
+        { headers },
       );
-
-      const paymentData = response.data.data;
-
-      if (paymentData.status === 'successful' && paymentData.amount >= transaction.amount.toNumber()) {
-        // Update transaction status
-        const updatedTransaction = await prisma.transaction.update({
-          where: { id: transaction.id },
-          data: {
-            status: 'COMPLETED',
-            metadata: {
-              ...(transaction.metadata as object || {}),
-              flutterwaveData: paymentData,
-            },
-          },
-        });
-
-        return {
-          status: 'success',
-          message: 'Payment verified successfully',
-          transaction: updatedTransaction,
-          data: paymentData,
-        };
-      } else {
-        await prisma.transaction.update({
-          where: { id: transaction.id },
-          data: { status: 'FAILED' },
-        });
-
-        return {
-          status: 'failed',
-          message: `Payment status: ${paymentData.status}`,
-          data: paymentData,
-        };
-      }
-    } catch (error: any) {
-      console.error('Flutterwave verification error:', error.response?.data || error.message);
-      throw new Error(error.message || 'Failed to verify Flutterwave payment');
+      return toRefundResult(data.data);
+    } catch (err) {
+      throw refundError('Flutterwave', err);
     }
   }
 
-  async handleWebhook(payload: any, signature?: string): Promise<VerifyPaymentResponse> {
-    // Flutterwave uses a secret hash set in the dashboard
-    const secretHash = process.env.FLUTTERWAVE_WEBHOOK_HASH;
-    if (signature && secretHash && signature !== secretHash) {
-      throw new Error('Invalid Flutterwave signature');
+  async findRefund({ refundExternalRef }: RefundInput): Promise<RefundResult | null> {
+    // Without an ID there is nothing to look up: an administrator has to check the dashboard
+    if (!refundExternalRef) return { status: 'pending' };
+    const headers = authorization();
+    try {
+      const { data } = await gatewayClient.get(`${BASE_URL}/refunds/${encodeURIComponent(refundExternalRef)}`, {
+        headers,
+      });
+      return toRefundResult(data.data);
+    } catch (err) {
+      throw gatewayError('Flutterwave', err);
     }
-
-    const event = payload.event;
-    const data = payload.data;
-    const reference = data.tx_ref;
-
-    if (data.status === 'successful') {
-        const transaction = await prisma.transaction.findUnique({
-            where: { reference },
-          });
-    
-          if (!transaction) {
-            throw new Error('Transaction not found');
-          }
-    
-          if (transaction.status === 'COMPLETED') {
-            return { status: 'success', message: 'Payment already processed', transaction };
-          }
-    
-          const updatedTransaction = await prisma.transaction.update({
-            where: { id: transaction.id },
-            data: {
-              status: 'COMPLETED',
-              externalRef: data.id?.toString(),
-              metadata: {
-                ...(transaction.metadata as object || {}),
-                flutterwaveData: data,
-              },
-            },
-          });
-    
-          return {
-            status: 'success',
-            message: 'Payment processed via webhook',
-            transaction: updatedTransaction,
-            data,
-          };
-    } else if (data.status === 'failed') {
-        await prisma.transaction.update({
-            where: { reference },
-            data: { status: 'FAILED' },
-          });
-    
-          return {
-            status: 'failed',
-            message: 'Payment failed via webhook',
-            data,
-          };
-    }
-
-    return {
-        status: 'pending',
-        message: `Status ${data.status} received but not processed`,
-        data,
-      };
   }
 }

@@ -1,26 +1,41 @@
 import app from './app';
-import dotenv from 'dotenv';
-import { initializePaymentConsumer } from './consumers/payment.consumer';
+import { env } from './config/env';
+import { startPaymentConsumer } from './consumers/payment.consumer';
+import { OrderService } from './services/order.service';
+import { disconnectProducer } from './utils/kafka';
+import { logger } from './utils/logger';
+import { observedGauge } from './utils/metrics';
+import prisma from './utils/prisma';
+import redis from './utils/redis';
+import { registerShutdown } from './utils/shutdown';
 
-dotenv.config();
+const MAINTENANCE_INTERVAL_MS = 60_000;
 
-const PORT = process.env.PORT || 3003;
+const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'order-service started'));
+const consumer = startPaymentConsumer();
 
-const server = app.listen(PORT, async () => {
-  console.log(`Order Service running on port ${PORT}`);
-  
-  // Initialize Kafka Consumers
+observedGauge('order_payment_issues_open', 'Payments that could not be applied and are not refunded yet', () =>
+  prisma.paymentIssue.count({ where: { resolvedAt: null } }),
+);
+
+const orderService = new OrderService();
+let running = false;
+const maintenance = setInterval(async () => {
+  if (running) return;
+  running = true;
   try {
-    await initializePaymentConsumer();
-    console.log('Kafka Consumers initialized');
-  } catch (error) {
-    console.error('Failed to initialize Kafka Consumers:', error);
+    await orderService.runMaintenance();
+  } catch (err) {
+    logger.error({ err }, 'order maintenance failed');
+  } finally {
+    running = false;
   }
-});
+}, MAINTENANCE_INTERVAL_MS);
 
-process.on('SIGTERM', () => {
-  console.log('SIGTERM signal received: closing HTTP server');
-  server.close(() => {
-    console.log('HTTP server closed');
-  });
-});
+registerShutdown(server, [
+  () => clearInterval(maintenance),
+  () => consumer.stop(),
+  () => disconnectProducer(),
+  () => prisma.$disconnect(),
+  () => redis.disconnect(),
+]);

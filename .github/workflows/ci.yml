@@ -1,0 +1,85 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci
+      - run: npm run lint
+
+  service:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        service: [api-gateway, auth-service, product-service, order-service, payment-service, email-service]
+    defaults:
+      run:
+        working-directory: services/${{ matrix.service }}
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env: { POSTGRES_PASSWORD: postgres }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/app
+      TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - run: npm ci
+      - name: Generate Prisma client
+        if: hashFiles(format('services/{0}/prisma/schema.prisma', matrix.service)) != ''
+        run: npx prisma generate
+      - run: npm run typecheck
+      - run: npm test
+      - name: Check that migrations match the schema
+        if: hashFiles(format('services/{0}/prisma/schema.prisma', matrix.service)) != ''
+        run: >-
+          npx prisma migrate deploy &&
+          npx prisma migrate diff --from-url "$DATABASE_URL" --to-schema-datamodel prisma/schema.prisma --exit-code
+      - run: npm audit --omit=dev --audit-level=high
+
+  end-to-end:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_FILE: docker-compose.yaml:docker-compose.e2e.yaml
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: admin-password-for-ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - name: Create secrets for this run
+        run: |
+          echo "JWT_SECRET=$(openssl rand -hex 32)" >> .env
+          echo "INTERNAL_SERVICE_TOKEN=$(openssl rand -hex 32)" >> .env
+      - run: docker compose up --build --detach --wait --wait-timeout 600
+      - run: docker compose exec -T -e ADMIN_EMAIL -e ADMIN_PASSWORD auth-service npm run create-admin
+      - run: node tests/e2e/smoke.mjs
+      - name: Dead-letter replay starts against the real Kafka
+        run: |
+          docker compose exec -T order-service npm run dlq:replay
+          docker compose exec -T email-service npm run dlq:replay
+      - name: Check monitoring files
+        run: |
+          docker compose -f docker-compose.yaml -f docker-compose.monitoring.yaml config --quiet
+          docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint promtool prom/prometheus:v3.1.0 check rules /m/alerts.yml
+          docker run --rm -v "$PWD/monitoring:/m:ro" --entrypoint amtool prom/alertmanager:v0.28.0 check-config /m/alertmanager.yml
+      - name: Logs
+        if: failure()
+        run: docker compose ps && docker compose logs --no-color --tail 200
